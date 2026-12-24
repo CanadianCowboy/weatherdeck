@@ -1,0 +1,449 @@
+//! Tool registry: the single data interface that the built-in intelligence
+//! layer works through. Every tool has a name, a description, a JSON-schema
+//! style parameter description and a handler. The rule engine calls tools
+//! directly; the optional model backend receives the same tool output as a
+//! digest. Adding a tool here makes it available to both.
+
+use serde_json::{json, Value};
+
+use crate::api::alerts::Alert;
+use crate::api::open_meteo::{HourSlot, WeatherData};
+use crate::config::SavedLocation;
+use crate::radar::{level_label, RadarAnalysis, Track};
+use crate::units::{compass, Units};
+use crate::wmo;
+
+pub struct ToolContext<'a> {
+    pub location: &'a SavedLocation,
+    pub units: Units,
+    pub weather: &'a WeatherData,
+    pub alerts: &'a [Alert],
+    pub alerts_note: Option<&'a str>,
+    pub radar: Option<&'a RadarAnalysis>,
+    /// Current unix time (seconds).
+    pub now_unix: i64,
+}
+
+pub type ToolHandler = fn(&ToolContext, &Value) -> Result<Value, String>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub parameters: fn() -> Value,
+    pub handler: ToolHandler,
+}
+
+pub const TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "get_current",
+        description: "Current observed conditions at the location: temperature, feels-like, humidity, wind, gusts, pressure, clouds and precipitation (metric units).",
+        parameters: || json!({"type": "object", "properties": {}, "required": []}),
+        handler: tool_get_current,
+    },
+    ToolSpec {
+        name: "get_forecast",
+        description: "Hourly forecast for the next `hours` hours (1-48, default 12) and daily forecast for the next `days` days (1-7, default 7). Metric units.",
+        parameters: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "hours": {"type": "integer", "minimum": 1, "maximum": 48, "default": 12},
+                    "days": {"type": "integer", "minimum": 1, "maximum": 7, "default": 7}
+                },
+                "required": []
+            })
+        },
+        handler: tool_get_forecast,
+    },
+    ToolSpec {
+        name: "get_alerts",
+        description: "Active official weather alerts for the location from NWS (US) or ECCC (Canada), sorted by urgency.",
+        parameters: || json!({"type": "object", "properties": {}, "required": []}),
+        handler: tool_get_alerts,
+    },
+    ToolSpec {
+        name: "get_radar_summary",
+        description: "Summary of the live precipitation radar around the location: coverage, intensity, nearest precipitation, and its estimated motion (speed and direction).",
+        parameters: || json!({"type": "object", "properties": {}, "required": []}),
+        handler: tool_get_radar_summary,
+    },
+    ToolSpec {
+        name: "get_history",
+        description: "Observed hourly weather for the past `hours` hours (1-24, default 12): temperature, precipitation, wind. Metric units.",
+        parameters: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "hours": {"type": "integer", "minimum": 1, "maximum": 24, "default": 12}
+                },
+                "required": []
+            })
+        },
+        handler: tool_get_history,
+    },
+    ToolSpec {
+        name: "compute_trends",
+        description: "Computed trends over the next `hours` hours (1-24, default 12): temperature change, precipitation totals, wind and gust peaks, minimum visibility, UV peak.",
+        parameters: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "hours": {"type": "integer", "minimum": 1, "maximum": 24, "default": 12}
+                },
+                "required": []
+            })
+        },
+        handler: tool_compute_trends,
+    },
+];
+
+pub fn find(name: &str) -> Option<&'static ToolSpec> {
+    TOOLS.iter().find(|t| t.name == name)
+}
+
+/// Call a tool by name.
+pub fn call(ctx: &ToolContext, name: &str, args: &Value) -> Result<Value, String> {
+    let spec = find(name).ok_or_else(|| format!("Unknown tool: {name}"))?;
+    (spec.handler)(ctx, args)
+}
+
+/// The catalog for display or for a model prompt.
+pub fn catalog() -> Value {
+    Value::Array(
+        TOOLS
+            .iter()
+            .map(|t| json!({"name": t.name, "description": t.description, "parameters": (t.parameters)()}))
+            .collect(),
+    )
+}
+
+fn arg_usize(args: &Value, key: &str, default: usize, min: usize, max: usize) -> usize {
+    args.get(key).and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(default).clamp(min, max)
+}
+
+fn hour_json(h: &HourSlot) -> Value {
+    json!({
+        "time": h.time.format("%Y-%m-%dT%H:%M").to_string(),
+        "temp_c": round1(h.temp_c),
+        "feels_c": round1(h.feels_c),
+        "precip_prob": h.precip_prob,
+        "precip_mm": round1(h.precip_mm),
+        "rain_mm": round1(h.rain_mm),
+        "snow_cm": round1(h.snow_cm),
+        "code": h.code,
+        "conditions": wmo::describe(h.code),
+        "wind_kmh": round1(h.wind_kmh),
+        "wind_dir": compass(h.wind_dir_deg),
+        "gust_kmh": h.gust_kmh.map(round1),
+        "visibility_km": h.visibility_m.map(|m| round1(m / 1000.0)),
+        "uv": h.uv
+    })
+}
+
+fn round1(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 10.0).round() / 10.0
+    } else {
+        0.0
+    }
+}
+
+fn tool_get_current(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
+    let c = &ctx.weather.current;
+    Ok(json!({
+        "location": ctx.location.label(),
+        "time_local": c.time.format("%Y-%m-%dT%H:%M").to_string(),
+        "temp_c": round1(c.temp_c),
+        "feels_c": round1(c.feels_c),
+        "humidity_pct": c.humidity,
+        "is_day": c.is_day,
+        "conditions": wmo::describe(c.code),
+        "code": c.code,
+        "precip_mm": c.precip_mm,
+        "rain_mm": c.rain_mm,
+        "snow_cm": c.snow_cm,
+        "cloud_pct": c.cloud_pct,
+        "pressure_hpa": c.pressure_hpa,
+        "wind_kmh": round1(c.wind_kmh),
+        "wind_dir_deg": c.wind_dir_deg,
+        "wind_dir": compass(c.wind_dir_deg),
+        "gust_kmh": c.gust_kmh.map(round1)
+    }))
+}
+
+fn tool_get_forecast(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
+    let hours = arg_usize(args, "hours", 12, 1, 48);
+    let days = arg_usize(args, "days", 7, 1, 7);
+    let hourly: Vec<Value> = ctx.weather.next_hours(hours).iter().map(hour_json).collect();
+    let daily: Vec<Value> = ctx
+        .weather
+        .upcoming_days()
+        .into_iter()
+        .take(days)
+        .map(|d| {
+            json!({
+                "date": d.date.format("%Y-%m-%d").to_string(),
+                "conditions": wmo::describe(d.code),
+                "code": d.code,
+                "tmax_c": round1(d.tmax_c),
+                "tmin_c": round1(d.tmin_c),
+                "precip_sum_mm": round1(d.precip_sum_mm),
+                "rain_sum_mm": round1(d.rain_sum_mm),
+                "snow_sum_cm": round1(d.snow_sum_cm),
+                "precip_prob_max": d.precip_prob_max,
+                "wind_max_kmh": round1(d.wind_max_kmh),
+                "gust_max_kmh": d.gust_max_kmh.map(round1),
+                "uv_max": d.uv_max,
+                "sunrise": d.sunrise,
+                "sunset": d.sunset
+            })
+        })
+        .collect();
+    Ok(json!({"hours": hourly, "days": daily}))
+}
+
+fn tool_get_alerts(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
+    let alerts: Vec<Value> = ctx
+        .alerts
+        .iter()
+        .map(|a| {
+            json!({
+                "source": a.source,
+                "event": a.event,
+                "severity": a.severity,
+                "rank": a.rank(),
+                "areas": a.areas,
+                "headline": a.headline,
+                "expires": a.expires,
+                "ends": a.ends,
+                "instruction": a.instruction
+            })
+        })
+        .collect();
+    Ok(json!({"count": alerts.len(), "alerts": alerts, "note": ctx.alerts_note}))
+}
+
+fn tool_get_radar_summary(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
+    let Some(r) = ctx.radar else {
+        return Ok(json!({"available": false, "reason": "radar frames not loaded yet"}));
+    };
+    Ok(json!({
+        "available": true,
+        "frame_time_unix": r.frame_time,
+        "is_forecast_frame": r.is_forecast,
+        "frame_count": r.frame_count,
+        "frame_span_minutes": r.frame_span_min,
+        "view_span_km": round1(r.view.width_km(96)),
+        "coverage_pct": round1(r.coverage_pct),
+        "max_level": r.max_level,
+        "max_intensity": level_label(r.max_level),
+        "at_location_level": r.at_location_level,
+        "at_location_intensity": level_label(r.at_location_level),
+        "nearest_precip_km": r.nearest_km.map(round1),
+        "nearest_precip_dir": r.nearest_bearing_deg.map(compass),
+        "motion_dir_deg": r.motion_dir_deg.map(round1),
+        "motion_dir": r.motion_dir_deg.map(compass),
+        "motion_speed_kmh": r.motion_speed_kmh.map(round1),
+        "track": match r.track {
+            Track::None => "none",
+            Track::AtLocation => "at_location",
+            Track::Likely => "likely_to_arrive",
+            Track::Possible => "possible",
+            Track::Unlikely => "unlikely",
+        },
+        "distance_to_location_km": r.precip_distance_km.map(round1),
+        "eta_minutes": r.precip_eta_min.map(|m| m.round())
+    }))
+}
+
+fn tool_get_history(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
+    let hours = arg_usize(args, "hours", 12, 1, 24);
+    let hourly: Vec<Value> = ctx.weather.past_hours(hours).iter().map(hour_json).collect();
+    Ok(json!({"hours": hourly}))
+}
+
+fn tool_compute_trends(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
+    let hours = arg_usize(args, "hours", 12, 1, 24);
+    let slots = ctx.weather.next_hours(hours);
+    if slots.is_empty() {
+        return Err("No hourly forecast available".into());
+    }
+    let first = &slots[0];
+    let last = &slots[slots.len() - 1];
+    let temp_change = last.temp_c - first.temp_c;
+    let temp_min = slots.iter().map(|s| s.temp_c).fold(f64::INFINITY, f64::min);
+    let temp_max = slots.iter().map(|s| s.temp_c).fold(f64::NEG_INFINITY, f64::max);
+    let feels_min = slots.iter().map(|s| s.feels_c).fold(f64::INFINITY, f64::min);
+    let feels_max = slots.iter().map(|s| s.feels_c).fold(f64::NEG_INFINITY, f64::max);
+    let trend = if temp_change <= -1.5 {
+        "falling"
+    } else if temp_change >= 1.5 {
+        "rising"
+    } else {
+        "steady"
+    };
+    let precip_total: f64 = slots.iter().map(|s| s.precip_mm).sum();
+    let rain_total: f64 = slots.iter().map(|s| s.rain_mm).sum();
+    let snow_total: f64 = slots.iter().map(|s| s.snow_cm).sum();
+    let max_prob = slots.iter().filter_map(|s| s.precip_prob).fold(f64::NAN, f64::max);
+    let wet_hours: Vec<String> = slots
+        .iter()
+        .filter(|s| s.precip_prob.unwrap_or(0.0) >= 40.0 || s.precip_mm >= 0.1 || s.snow_cm >= 0.1)
+        .map(|s| s.time.format("%H:%M").to_string())
+        .collect();
+    let max_rain_hour = slots.iter().map(|s| s.rain_mm).fold(0.0f64, f64::max);
+    let max_snow_hour = slots.iter().map(|s| s.snow_cm).fold(0.0f64, f64::max);
+    let (max_wind_kmh, max_gust_kmh) = slots.iter().fold((0.0f64, 0.0f64), |(w, g), s| {
+        (w.max(s.wind_kmh), g.max(s.gust_kmh.unwrap_or(0.0)))
+    });
+    let wind_dir_at_max = slots
+        .iter()
+        .max_by(|a, b| a.wind_kmh.partial_cmp(&b.wind_kmh).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|s| compass(s.wind_dir_deg))
+        .unwrap_or("N");
+    let min_vis_km = slots.iter().filter_map(|s| s.visibility_m).fold(f64::INFINITY, f64::min);
+    let max_uv = slots.iter().filter_map(|s| s.uv).fold(0.0f64, f64::max);
+    let freezing_hours: Vec<String> = slots
+        .iter()
+        .filter(|s| wmo::is_freezing(s.code))
+        .map(|s| s.time.format("%H:%M").to_string())
+        .collect();
+    let thunder_hours: Vec<String> = slots
+        .iter()
+        .filter(|s| wmo::is_thunder(s.code))
+        .map(|s| s.time.format("%H:%M").to_string())
+        .collect();
+
+    Ok(json!({
+        "hours": slots.len(),
+        "period_start": first.time.format("%H:%M").to_string(),
+        "period_end": last.time.format("%H:%M").to_string(),
+        "temp_start_c": round1(first.temp_c),
+        "temp_end_c": round1(last.temp_c),
+        "temp_change_c": round1(temp_change),
+        "temp_min_c": round1(temp_min),
+        "temp_max_c": round1(temp_max),
+        "temp_trend": trend,
+        "feels_min_c": round1(feels_min),
+        "feels_max_c": round1(feels_max),
+        "precip_total_mm": round1(precip_total),
+        "rain_total_mm": round1(rain_total),
+        "snow_total_cm": round1(snow_total),
+        "max_rain_hour_mm": round1(max_rain_hour),
+        "max_snow_hour_cm": round1(max_snow_hour),
+        "max_precip_prob": if max_prob.is_nan() { Value::Null } else { json!(round1(max_prob)) },
+        "wet_hours": wet_hours,
+        "max_wind_kmh": round1(max_wind_kmh),
+        "wind_dir_at_max": wind_dir_at_max,
+        "max_gust_kmh": round1(max_gust_kmh),
+        "min_visibility_km": if min_vis_km.is_finite() { json!(round1(min_vis_km)) } else { Value::Null },
+        "max_uv": round1(max_uv),
+        "freezing_hours": freezing_hours,
+        "thunder_hours": thunder_hours,
+        "sunrise": ctx.weather.today().map(|d| d.sunrise.clone()).unwrap_or_default(),
+        "sunset": ctx.weather.today().map(|d| d.sunset.clone()).unwrap_or_default()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::open_meteo::{parse_forecast, RawForecast};
+
+    fn weather() -> WeatherData {
+        let text = include_str!("../../tests/fixtures/open_meteo_forecast.json");
+        let raw: RawForecast = serde_json::from_str(text).unwrap();
+        parse_forecast(&raw, 12_345).unwrap()
+    }
+
+    fn ctx<'a>(loc: &'a SavedLocation, w: &'a WeatherData, alerts: &'a [Alert], radar: Option<&'a RadarAnalysis>) -> ToolContext<'a> {
+        ToolContext { location: loc, units: Units::for_location(crate::config::UnitsSetting::Auto, loc), weather: w, alerts, alerts_note: None, radar, now_unix: w.now_unix() }
+    }
+
+    #[test]
+    fn registry_is_consistent() {
+        let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
+        for expected in ["get_current", "get_forecast", "get_alerts", "get_radar_summary", "get_history", "compute_trends"] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+        // Unique names, non-empty descriptions, valid parameter schemas.
+        for (i, t) in TOOLS.iter().enumerate() {
+            assert!(!t.description.is_empty());
+            assert_eq!((t.parameters)()["type"], "object");
+            for other in &TOOLS[i + 1..] {
+                assert_ne!(t.name, other.name);
+            }
+        }
+        assert_eq!(catalog().as_array().unwrap().len(), TOOLS.len());
+    }
+
+    #[test]
+    fn unknown_tool_is_an_error() {
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let c = ctx(&loc, &w, &[], None);
+        assert!(call(&c, "nope", &json!({})).unwrap_err().contains("Unknown tool"));
+    }
+
+    #[test]
+    fn current_and_forecast_tools() {
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let c = ctx(&loc, &w, &[], None);
+        let cur = call(&c, "get_current", &json!({})).unwrap();
+        assert_eq!(cur["temp_c"], -12.3);
+        assert_eq!(cur["wind_dir"], "NW");
+        assert_eq!(cur["conditions"], "Mainly clear");
+
+        let fc = call(&c, "get_forecast", &json!({"hours": 6, "days": 3})).unwrap();
+        assert_eq!(fc["hours"].as_array().unwrap().len(), 6);
+        assert_eq!(fc["days"].as_array().unwrap().len(), 3);
+        assert_eq!(fc["hours"][0]["time"], "2026-12-24T06:00");
+
+        // Out-of-range arguments are clamped, not rejected.
+        let fc = call(&c, "get_forecast", &json!({"hours": 999, "days": 0})).unwrap();
+        assert_eq!(fc["hours"].as_array().unwrap().len(), 48);
+        assert_eq!(fc["days"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn history_returns_past_hours() {
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let c = ctx(&loc, &w, &[], None);
+        let h = call(&c, "get_history", &json!({"hours": 6})).unwrap();
+        let hours = h["hours"].as_array().unwrap();
+        assert_eq!(hours.len(), 6);
+        assert_eq!(hours[5]["time"], "2026-12-24T05:00");
+    }
+
+    #[test]
+    fn trends_are_consistent_with_forecast() {
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let c = ctx(&loc, &w, &[], None);
+        let t = call(&c, "compute_trends", &json!({"hours": 12})).unwrap();
+        assert_eq!(t["hours"], 12);
+        let fc = call(&c, "get_forecast", &json!({"hours": 12})).unwrap();
+        let first = fc["hours"][0]["temp_c"].as_f64().unwrap();
+        let last = fc["hours"][11]["temp_c"].as_f64().unwrap();
+        assert!((t["temp_start_c"].as_f64().unwrap() - first).abs() < 0.11);
+        assert!((t["temp_end_c"].as_f64().unwrap() - last).abs() < 0.11);
+        assert!((t["temp_change_c"].as_f64().unwrap() - (last - first)).abs() < 0.25);
+        assert!(["falling", "rising", "steady"].contains(&t["temp_trend"].as_str().unwrap()));
+        assert!(t["max_gust_kmh"].as_f64().unwrap() >= t["max_wind_kmh"].as_f64().unwrap());
+    }
+
+    #[test]
+    fn radar_tool_without_radar_and_alerts_tool() {
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let alerts = vec![Alert {
+            source: "ECCC".into(), event: "Snowfall Warning".into(), severity: "severe".into(),
+            areas: "Winnipeg".into(), headline: "Snowfall - Winnipeg".into(),
+            description: String::new(), instruction: String::new(), expires: String::new(), ends: String::new(),
+        }];
+        let c = ctx(&loc, &w, &alerts, None);
+        let r = call(&c, "get_radar_summary", &json!({})).unwrap();
+        assert_eq!(r["available"], false);
+        let a = call(&c, "get_alerts", &json!({})).unwrap();
+        assert_eq!(a["count"], 1);
+        assert_eq!(a["alerts"][0]["event"], "Snowfall Warning");
+    }
+}

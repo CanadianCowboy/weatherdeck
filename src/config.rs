@@ -1,0 +1,232 @@
+//! Configuration file: saved locations, units, refresh intervals and the
+//! optional AI model backend. Stored as TOML in the user's config directory.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UnitsSetting {
+    Auto,
+    Metric,
+    Imperial,
+}
+
+impl Default for UnitsSetting {
+    fn default() -> Self {
+        UnitsSetting::Auto
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AiBackendSetting {
+    /// Use the model when one is configured, otherwise rules only.
+    Auto,
+    /// Never call a model.
+    Rules,
+    /// Require the model; fall back to rules with a note if it fails.
+    Model,
+}
+
+impl Default for AiBackendSetting {
+    fn default() -> Self {
+        AiBackendSetting::Auto
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavedLocation {
+    pub name: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub country_code: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    #[serde(default)]
+    pub timezone: String,
+}
+
+impl SavedLocation {
+    pub fn label(&self) -> String {
+        if self.region.is_empty() || self.region == self.name {
+            if self.country.is_empty() {
+                self.name.clone()
+            } else {
+                format!("{}, {}", self.name, self.country)
+            }
+        } else {
+            format!("{}, {}", self.name, self.region)
+        }
+    }
+
+    /// Stable key for cache files.
+    pub fn key(&self) -> String {
+        format!("{:.3}_{:.3}", self.latitude, self.longitude)
+    }
+
+    pub fn winnipeg() -> Self {
+        SavedLocation {
+            name: "Winnipeg".into(),
+            region: "Manitoba".into(),
+            country: "Canada".into(),
+            country_code: "CA".into(),
+            latitude: 49.8951,
+            longitude: -97.1384,
+            timezone: "America/Winnipeg".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// auto | rules | model
+    pub backend: AiBackendSetting,
+    /// OpenAI-compatible chat completions base URL (Ollama, llama.cpp, LM Studio, vLLM, ...).
+    pub base_url: String,
+    /// Model name. Empty means "no model configured" (rules only).
+    pub model: String,
+    /// Name of the environment variable that holds the API key (optional for local servers).
+    pub api_key_env: String,
+    pub timeout_secs: u64,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        AiConfig {
+            backend: AiBackendSetting::Auto,
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: String::new(),
+            api_key_env: "WEATHER_TUI_AI_KEY".into(),
+            timeout_secs: 25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// auto | metric | imperial
+    pub units: UnitsSetting,
+    pub refresh_secs: u64,
+    pub radar_refresh_secs: u64,
+    /// 0 = very wide view, 5 = close up. Each step halves the ground distance per cell.
+    pub radar_zoom: u8,
+    pub radar_loop: bool,
+    pub locations: Vec<SavedLocation>,
+    pub ai: AiConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            units: UnitsSetting::Auto,
+            refresh_secs: 600,
+            radar_refresh_secs: 300,
+            radar_zoom: 2,
+            radar_loop: true,
+            locations: vec![SavedLocation::winnipeg()],
+            ai: AiConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn default_path() -> PathBuf {
+        if let Ok(p) = std::env::var("WEATHER_TUI_CONFIG") {
+            return PathBuf::from(p);
+        }
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("weather-tui")
+            .join("config.toml")
+    }
+
+    /// Load config. Returns the config and an optional human-readable warning.
+    pub fn load(path: &Path) -> (Config, Option<String>) {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str::<Config>(&text) {
+                Ok(mut cfg) => {
+                    let warn = cfg.sanitize();
+                    (cfg, warn)
+                }
+                Err(e) => {
+                    let mut cfg = Config::default();
+                    cfg.sanitize();
+                    (cfg, Some(format!("Config error ({}); using defaults", e)))
+                }
+            },
+            Err(_) => {
+                let mut cfg = Config::default();
+                cfg.sanitize();
+                (cfg, None)
+            }
+        }
+    }
+
+    /// Clamp values into sane ranges and make sure there is at least one location.
+    pub fn sanitize(&mut self) -> Option<String> {
+        let mut warn = None;
+        if self.locations.is_empty() {
+            self.locations = Config::default().locations;
+            warn = Some("No saved locations; added Winnipeg".into());
+        }
+        self.refresh_secs = self.refresh_secs.clamp(30, 86_400);
+        self.radar_refresh_secs = self.radar_refresh_secs.clamp(60, 86_400);
+        self.radar_zoom = self.radar_zoom.min(5);
+        self.ai.timeout_secs = self.ai.timeout_secs.clamp(3, 120);
+        warn
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create config dir: {e}"))?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| format!("Cannot encode config: {e}"))?;
+        std::fs::write(path, text).map_err(|e| format!("Cannot write config: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_has_winnipeg() {
+        let cfg = Config::default();
+        assert_eq!(cfg.locations[0].name, "Winnipeg");
+        assert_eq!(cfg.locations[0].country_code, "CA");
+        assert_eq!(cfg.units, UnitsSetting::Auto);
+    }
+
+    #[test]
+    fn round_trip_toml() {
+        let cfg = Config::default();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.locations, cfg.locations);
+        assert_eq!(back.refresh_secs, cfg.refresh_secs);
+    }
+
+    #[test]
+    fn partial_toml_uses_defaults() {
+        let cfg: Config = toml::from_str("units = \"imperial\"\n").unwrap();
+        assert_eq!(cfg.units, UnitsSetting::Imperial);
+        assert_eq!(cfg.locations.len(), 1);
+        assert_eq!(cfg.ai.backend, AiBackendSetting::Auto);
+    }
+
+    #[test]
+    fn sanitize_fixes_bad_values() {
+        let mut cfg: Config = toml::from_str("refresh_secs = 1\nradar_zoom = 99\n").unwrap();
+        cfg.locations.clear();
+        assert!(cfg.sanitize().is_some());
+        assert_eq!(cfg.refresh_secs, 30);
+        assert_eq!(cfg.radar_zoom, 5);
+        assert_eq!(cfg.locations.len(), 1);
+    }
+}

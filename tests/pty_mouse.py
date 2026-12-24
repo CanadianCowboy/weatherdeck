@@ -354,6 +354,41 @@ def run_main_session(binary, workdir):
         assert b"?1000h" in raw, "mouse button tracking not enabled"
         log("mouse capture enabled: SGR 1006 + button/motion tracking, alt screen on")
 
+        # ---- Dropdown pickers: right click, left click, keys -------------
+        s.wait_for(lambda sc: sc.has("MAP FULL") and sc.has("UNITS AUTO"), 6, "controls strip")
+        pos = s.screen.find("MAP FULL")
+        assert pos is not None, s.screen.snapshot()
+        s.right_click(pos[0] + 2, pos[1])
+        s.wait_text("SELECT // MAP UNDERLAY", 5)
+        item = s.screen.find("COAST")
+        assert item is not None, s.screen.snapshot()
+        s.left_click(item[0] + 2, item[1])
+        s.wait_gone("SELECT //", 4)
+        s.wait_text("MAP COAST", 4)
+        log("right click on MAP control opened its picker; a real click on COAST applied it")
+        pos = s.screen.find("MAP COAST")
+        assert pos is not None, s.screen.snapshot()
+        s.left_click(pos[0] + 2, pos[1])
+        s.wait_text("SELECT // MAP UNDERLAY", 5)
+        assert s.screen.has("▸● COAST") or s.screen.has("▸ ● COAST") or s.screen.has("COAST"), s.screen.snapshot()
+        s.send(b"\x1b[B")  # Down -> BORDERS
+        s.settle(0.12)
+        s.send(b"\r")  # Enter picks
+        s.wait_gone("SELECT //", 4)
+        s.wait_text("MAP BORDERS", 4)
+        log("left click on MAP control opened the picker; Down + Enter moved the underlay to BORDERS")
+        s.send(b"g")
+        s.wait_text("SELECT // RADAR RANGE", 5)
+        s.send(b"\x1b")  # Esc closes
+        s.wait_gone("SELECT //", 4)
+        log("key 'g' opened the radar range picker and Esc closed it")
+        s.send(b"s")
+        s.wait_text("SELECT // SAVED LOCATIONS", 5)
+        s.wait_text("Detect location (auto)", 4)
+        s.send(b"\x1b")
+        s.wait_gone("SELECT //", 4)
+        log("key 's' opened the saved-location picker with the detect-location entry")
+
         # ---- Radar tab: click tab ----------------------------------------
         click_tab(s, "2:RADAR", "RADAR SCOPE")
         log("left click on 2:RADAR opened the radar scope")

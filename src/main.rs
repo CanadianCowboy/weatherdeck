@@ -899,10 +899,18 @@ fn print_report(app: &App, note: Option<String>) {
             println!("  {n}");
         }
     } else {
-        for a in &d.alerts {
-            println!("  [{} · {}] {}", a.source, a.severity, a.event);
+        let now = weather_tui::api::now_unix();
+        for (i, a) in d.alerts.iter().enumerate() {
+            let time_note = a.time_phrase(now);
+            println!("  #{} [{} · {}] {}", i + 1, a.source, a.severity, a.event);
             println!("    Areas: {}", a.areas);
-            println!("    Expires: {}  Ends: {}", a.expires, a.ends);
+            println!(
+                "    Expires: {}  Ends: {}{}",
+                a.expires,
+                a.ends,
+                if time_note.is_empty() { String::new() } else { format!("  ({time_note})") }
+            );
+            println!("    What it means: {}", weather_tui::api::alerts::alert_meaning(a, units));
             for line in a.description.lines().take(8) {
                 println!("    {}", line.trim());
             }

@@ -5,15 +5,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::crossterm::event::KeyEventKind;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 
 use crate::ai::tools::ToolContext;
 use crate::ai::{Briefing, Intelligence};
 use crate::api::alerts::{Alert, AlertsResult};
 use crate::api::open_meteo::{GeocodeResult, WeatherData};
-use crate::config::{Config, SavedLocation};
+use crate::config::{Config, SavedLocation, ThemeSetting};
 use crate::crosscheck::{self, CrossCheck, RadarCheck};
+use crate::hits::{HitMap, HitTarget, PanelKind};
 use crate::radar::{self, RadarAnalysis, RadarView, SampledFrame, GRID_COLS, GRID_ROWS};
 use crate::sources::{ChainResult, ForecastSource, SourceInfo, Tier};
 use crate::units::Units;
@@ -54,6 +54,7 @@ pub enum InputMode {
     Normal,
     LocationPicker,
     AddLocation,
+    RenameLocation(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +137,78 @@ pub struct RadarReady {
     pub xcheck: Option<RadarCheck>,
 }
 
+#[derive(Debug, Clone)]
+pub struct MenuItem {
+    pub label: String,
+    pub action: MenuAction,
+}
+
+/// Everything a context menu entry can do. Menu contents are computed from
+/// the current state when the menu opens; the action carries its own data.
+#[derive(Debug, Clone)]
+pub enum MenuAction {
+    None,
+    Copy(String),
+    SetOrigin { lat: f64, lon: f64 },
+    ForecastAt { lat: f64, lon: f64 },
+    ZoomIn,
+    ZoomOut,
+    Recenter,
+    Refresh,
+    RefreshRadar,
+    ToggleLoop,
+    ToggleSweep,
+    ToggleTheme,
+    SwitchLocation(usize),
+    RenameLocation(usize),
+    RemoveLocation(usize),
+    AddLocation,
+    OpenLocations,
+    OpenAlert(usize),
+    ToggleAlert(usize),
+    ExpandAllAlerts(bool),
+    CopyAlert(usize),
+    CopyAllAlerts,
+    SelectHour(usize),
+    SelectDay(usize),
+    Scroll(i32),
+    Tab(Tab),
+    CloseMenu,
+    ClosePopup,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenu {
+    /// Screen position where the right click happened.
+    pub x: u16,
+    pub y: u16,
+    pub title: String,
+    pub items: Vec<MenuItem>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DragState {
+    pub last_col: u16,
+    pub last_row: u16,
+    pub moved: bool,
+    pub radar: bool,
+}
+
+/// Result of "forecast at point" (a pinned radar point or a map origin).
+#[derive(Debug, Clone)]
+pub struct PointForecast {
+    pub lat: f64,
+    pub lon: f64,
+    pub label: String,
+    pub loading: bool,
+    pub source: Option<SourceInfo>,
+    pub weather: Option<WeatherData>,
+    pub crosscheck: Option<CrossCheck>,
+    pub error: Option<String>,
+    pub source_errors: Vec<(SourceInfo, String)>,
+}
+
 #[derive(Debug)]
 pub enum Action {
     Quit,
@@ -145,11 +218,14 @@ pub enum Action {
     SaveConfig,
     Geocode(String),
     RefreshRadar,
+    CopyText(String),
+    PointForecast { lat: f64, lon: f64, loc: SavedLocation },
 }
 
 #[derive(Debug)]
 pub enum AppEvent {
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Resize(u16, u16),
     Refreshed {
         loc_key: String,
@@ -170,6 +246,11 @@ pub enum AppEvent {
     Geocode {
         query: String,
         result: Result<Vec<GeocodeResult>, String>,
+    },
+    Point {
+        lat: f64,
+        lon: f64,
+        result: Result<ChainResult, String>,
     },
     Tick(i64),
 }
@@ -197,6 +278,28 @@ pub struct App {
     pub refresh_due_s: i64,
     anim_accum_ms: i64,
     actions: Vec<Action>,
+    // ---- tactical console / mouse state ----
+    /// Wall clock in unix seconds, refreshed on every tick (header clocks).
+    pub now_unix: i64,
+    /// Radar sweep angle in degrees (0 = north, clockwise).
+    pub sweep_deg: u16,
+    /// Target under the mouse cursor (from the last drawn hit map).
+    pub hover: Option<HitTarget>,
+    /// Hit map of the last drawn frame.
+    pub hits: HitMap,
+    /// Radar grid window drawn in the last frame (for click/drag mapping).
+    pub radar_geom: Option<crate::hits::RadarGeom>,
+    pub hourly_scroll: usize,
+    pub selected_hour: usize,
+    pub selected_day: usize,
+    pub selected_alert: Option<usize>,
+    pub expanded_alerts: Vec<usize>,
+    pub menu: Option<ContextMenu>,
+    /// Pinned radar point (lat, lon).
+    pub radar_pin: Option<(f64, f64)>,
+    pub drag: Option<DragState>,
+    pub point: Option<PointForecast>,
+    pub help_scroll: u16,
 }
 
 impl App {
@@ -226,6 +329,21 @@ impl App {
             refresh_due_s: 0,
             anim_accum_ms: 0,
             actions: Vec::new(),
+            now_unix: crate::api::now_unix(),
+            sweep_deg: 0,
+            hover: None,
+            hits: HitMap::new(),
+            radar_geom: None,
+            hourly_scroll: 0,
+            selected_hour: 0,
+            selected_day: 0,
+            selected_alert: None,
+            expanded_alerts: Vec::new(),
+            menu: None,
+            radar_pin: None,
+            drag: None,
+            point: None,
+            help_scroll: 0,
             config,
         };
         app.actions.push(Action::FetchData);
@@ -290,6 +408,15 @@ impl App {
         self.model_waiting = false;
         self.briefing_scroll = 0;
         self.alerts_scroll = 0;
+        self.hourly_scroll = 0;
+        self.selected_hour = 0;
+        self.selected_day = 0;
+        self.selected_alert = None;
+        self.expanded_alerts.clear();
+        self.radar_pin = None;
+        self.point = None;
+        self.menu = None;
+        self.help_scroll = 0;
         let loc = self.config.locations[idx].clone();
         self.radar = RadarState::new(
             RadarView::new(loc.latitude, loc.longitude, self.config.radar_zoom),
@@ -549,6 +676,10 @@ impl App {
 
     pub fn on_tick(&mut self, now_ms: i64) {
         self.spinner = self.spinner.wrapping_add(1);
+        self.now_unix = now_ms / 1000;
+        if self.config.sweep && self.tab == Tab::Radar && !self.radar.frames.is_empty() {
+            self.sweep_deg = (self.sweep_deg + 7) % 360;
+        }
         // Radar animation: advance frames asynchronously w.r.t. input handling.
         if self.radar.playing
             && self.tab == Tab::Radar
@@ -587,9 +718,18 @@ impl App {
             self.quit = true;
             return;
         }
-        match self.mode {
+        if self.menu.is_some() {
+            self.key_menu(key);
+            return;
+        }
+        if self.mode == InputMode::Normal && self.point.is_some() && key.code == KeyCode::Esc {
+            self.point = None;
+            return;
+        }
+        match self.mode.clone() {
             InputMode::AddLocation => self.key_add_location(key),
             InputMode::LocationPicker => self.key_picker(key),
+            InputMode::RenameLocation(idx) => self.key_rename(key, idx),
             InputMode::Normal => self.key_normal(key),
         }
     }
@@ -623,7 +763,15 @@ impl App {
                 let prev = (self.loc_index + self.config.locations.len() - 1) % self.config.locations.len();
                 self.set_location(prev);
             }
+            KeyCode::Char('t') => self.toggle_theme(),
             _ => match self.tab {
+                Tab::Dashboard => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.scroll_active(-1),
+                    KeyCode::Down | KeyCode::Char('j') => self.scroll_active(1),
+                    KeyCode::Left => self.selected_hour = self.selected_hour.saturating_sub(1),
+                    KeyCode::Right => self.selected_hour = (self.selected_hour + 1).min(23),
+                    _ => {}
+                },
                 Tab::Radar => self.key_radar(key, km),
                 Tab::Briefing => match key.code {
                     KeyCode::Up | KeyCode::Char('k') => self.briefing_scroll = self.briefing_scroll.saturating_sub(1),
@@ -637,9 +785,19 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => self.alerts_scroll = self.alerts_scroll.saturating_add(1),
                     KeyCode::PageUp => self.alerts_scroll = self.alerts_scroll.saturating_sub(8),
                     KeyCode::PageDown => self.alerts_scroll = self.alerts_scroll.saturating_add(8),
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if self.data.as_ref().map(|d| !d.alerts.is_empty()).unwrap_or(false) {
+                            let idx = self.selected_alert.unwrap_or(0).min(self.data.as_ref().map(|d| d.alerts.len() - 1).unwrap_or(0));
+                            self.toggle_alert_expanded(idx);
+                        }
+                    }
                     _ => {}
                 },
-                _ => {}
+                Tab::Help => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.help_scroll = self.help_scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => self.help_scroll = self.help_scroll.saturating_add(1),
+                    _ => {}
+                },
             },
         }
     }
@@ -706,11 +864,7 @@ impl App {
         if changed {
             // The old frames are for the old view: drop them so the user never
             // reads a stale picture with the wrong center or scale.
-            self.radar.frames.clear();
-            self.radar.analysis = None;
-            self.radar.ready = false;
-            self.radar.index = 0;
-            self.request_radar();
+            self.invalidate_radar();
         }
     }
 
@@ -739,23 +893,8 @@ impl App {
                 self.status = "Type a place name and press Enter (Esc cancels)".into();
             }
             KeyCode::Char('x') | KeyCode::Delete => {
-                if self.config.locations.len() <= 1 {
-                    self.status = "Cannot remove the last saved location".into();
-                    return;
-                }
                 let idx = self.picker_index.min(self.config.locations.len() - 1);
-                let removed = self.config.locations.remove(idx);
-                self.actions.push(Action::SaveConfig);
-                self.status = format!("Removed {}", removed.name);
-                self.picker_index = idx.min(self.config.locations.len() - 1);
-                if idx < self.loc_index {
-                    self.loc_index -= 1;
-                } else if idx == self.loc_index {
-                    self.loc_index = self.loc_index.min(self.config.locations.len() - 1);
-                    let keep = self.loc_index;
-                    self.loc_index = 0;
-                    self.set_location(keep);
-                }
+                self.remove_location(idx);
             }
             _ => {}
         }
@@ -787,6 +926,937 @@ impl App {
             _ => {}
         }
     }
+
+    // ---------- Mouse, menus, radar pins, point forecasts ----------
+
+    fn toggle_theme(&mut self) {
+        self.config.theme = match self.config.theme {
+            ThemeSetting::Amber => ThemeSetting::Green,
+            ThemeSetting::Green => ThemeSetting::Amber,
+        };
+        self.status = format!("Theme: {:?}", self.config.theme);
+    }
+
+    pub fn current_frame(&self) -> Option<&SampledFrame> {
+        if self.radar.frames.is_empty() {
+            None
+        } else {
+            self.radar.frames.get(self.radar.index.min(self.radar.frames.len() - 1))
+        }
+    }
+
+    /// Drop the radar frames of the old view and request new ones.
+    fn invalidate_radar(&mut self) {
+        self.radar.frames.clear();
+        self.radar.analysis = None;
+        self.radar.ready = false;
+        self.radar.index = 0;
+        self.radar.xcheck = None;
+        self.radar.source = None;
+        self.request_radar();
+    }
+
+    /// Pin a radar grid cell, store its coordinates and show the cell readout.
+    pub fn pin_at_cell(&mut self, col: usize, row: usize) -> Option<(f64, f64)> {
+        if col >= GRID_COLS || row >= GRID_ROWS {
+            return None;
+        }
+        let (lat, lon) = radar::cell_latlon(&self.radar.view, GRID_COLS, GRID_ROWS, col, row);
+        self.radar_pin = Some((lat, lon));
+        let level = self
+            .current_frame()
+            .map(|f| f.cell_level(col.min(f.cols.saturating_sub(1)), row.min(f.rows.saturating_sub(1))))
+            .unwrap_or(0);
+        let loc = self.active_location();
+        let dist = crate::sources::haversine_km(loc.latitude, loc.longitude, lat, lon);
+        self.status = format!(
+            "PIN {} · cell {level} {} · {:.0} km from {}",
+            crate::tactical::fmt_latlon(lat, lon),
+            radar::level_label(level),
+            dist,
+            loc.name
+        );
+        Some((lat, lon))
+    }
+
+    /// Text copied by the radar "copy raw value" action for a grid cell.
+    pub fn radar_pin_readout(&self, col: usize, row: usize) -> String {
+        let frame = self.current_frame();
+        let (cols, rows) = frame.map(|f| (f.cols, f.rows)).unwrap_or((GRID_COLS, GRID_ROWS));
+        let col = col.min(cols.saturating_sub(1));
+        let row = row.min(rows.saturating_sub(1));
+        let (lat, lon) = radar::cell_latlon(&self.radar.view, cols, rows, col, row);
+        let level = frame.map(|f| f.cell_level(col, row)).unwrap_or(0);
+        let ftime = frame.map(|f| crate::tactical::fmt_utc(f.time)).unwrap_or_else(|| "n/a".into());
+        let src = self.radar.source.map(|s| s.label()).unwrap_or_else(|| "radar not loaded".into());
+        let here = self.active_location();
+        let dist = crate::sources::haversine_km(here.latitude, here.longitude, lat, lon);
+        let dir = bearing_between(here.latitude, here.longitude, lat, lon);
+        format!(
+            "PIN {} | cell col {col} row {row} | level {level} ({}) | {:.0} km {} of {} | frame {ftime} | source {src}",
+            crate::tactical::fmt_latlon(lat, lon),
+            radar::level_label(level),
+            dist,
+            crate::units::compass_word(dir),
+            here.name
+        )
+    }
+
+    fn hour_summary(&self, idx: usize) -> String {
+        let Some(d) = &self.data else { return String::new() };
+        let u = self.units();
+        match d.weather.next_hours(24).get(idx) {
+            Some(h) => format!(
+                "{} {} {} feels {} · P{}%",
+                h.time.format("%H:%M"),
+                crate::wmo::glyph(h.code, true),
+                u.fmt_temp(h.temp_c),
+                u.fmt_temp(h.feels_c),
+                h.precip_prob.map(|p| format!("{p:.0}")).unwrap_or_else(|| "-".into())
+            ),
+            None => String::new(),
+        }
+    }
+
+    fn hour_line(&self, idx: usize) -> String {
+        let Some(d) = &self.data else { return String::new() };
+        let u = self.units();
+        let Some(h) = d.weather.next_hours(24).get(idx) else { return String::new() };
+        format!(
+            "{} {} | temp {} feels {} | prob {}% | rain {} snow {} | wind {} {} | gust {} | code {}",
+            h.time.format("%Y-%m-%d %H:%M"),
+            crate::wmo::describe(h.code),
+            u.fmt_temp(h.temp_c),
+            u.fmt_temp(h.feels_c),
+            h.precip_prob.map(|p| format!("{p:.0}")).unwrap_or_else(|| "-".into()),
+            u.fmt_precip(h.rain_mm),
+            u.fmt_snow(h.snow_cm),
+            crate::units::compass(h.wind_dir_deg),
+            u.fmt_wind(h.wind_kmh),
+            h.gust_kmh.map(|g| u.fmt_wind(g)).unwrap_or_else(|| "-".into()),
+            h.code
+        )
+    }
+
+    fn hourly_table(&self) -> String {
+        let Some(d) = &self.data else { return String::new() };
+        let mut out = String::from("HOURLY FORECAST\n");
+        for i in 0..d.weather.next_hours(24).len() {
+            out.push_str(&self.hour_line(i));
+            out.push('\n');
+        }
+        out
+    }
+
+    fn day_line(&self, idx: usize) -> String {
+        let Some(d) = &self.data else { return String::new() };
+        let u = self.units();
+        let Some(day) = d.weather.upcoming_days().get(idx).copied() else { return String::new() };
+        format!(
+            "{} {} | high {} low {} | prob {}% | rain {} snow {} | wind {} gust {}",
+            day.date.format("%Y-%m-%d"),
+            crate::wmo::describe(day.code),
+            u.fmt_temp(day.tmax_c),
+            u.fmt_temp(day.tmin_c),
+            day.precip_prob_max.map(|p| format!("{p:.0}")).unwrap_or_else(|| "-".into()),
+            u.fmt_precip(day.rain_sum_mm),
+            u.fmt_snow(day.snow_sum_cm),
+            u.fmt_wind(day.wind_max_kmh),
+            day.gust_max_kmh.map(|g| u.fmt_wind(g)).unwrap_or_else(|| "-".into())
+        )
+    }
+
+    fn daily_table(&self) -> String {
+        let Some(d) = &self.data else { return String::new() };
+        let mut out = String::from("DAILY FORECAST\n");
+        for i in 0..d.weather.upcoming_days().len() {
+            out.push_str(&self.day_line(i));
+            out.push('\n');
+        }
+        out
+    }
+
+    fn current_text(&self) -> String {
+        let Some(d) = &self.data else { return String::new() };
+        let u = self.units();
+        let c = &d.weather.current;
+        format!(
+            "{} {} {} | feels {} | wind {} ({}°) {} gust {} | humidity {}% | pressure {} | precip {} | obs {} | source {}",
+            crate::wmo::glyph(c.code, c.is_day),
+            u.fmt_temp(c.temp_c),
+            crate::wmo::describe(c.code),
+            u.fmt_temp(c.feels_c),
+            crate::units::compass(c.wind_dir_deg),
+            c.wind_dir_deg.round(),
+            u.fmt_wind(c.wind_kmh),
+            c.gust_kmh.map(|g| u.fmt_wind(g)).unwrap_or_else(|| "-".into()),
+            c.humidity.map(|h| format!("{h:.0}")).unwrap_or_else(|| "-".into()),
+            c.pressure_hpa.map(|p| u.fmt_pressure(p)).unwrap_or_else(|| "-".into()),
+            u.fmt_precip(c.precip_mm),
+            c.time.format("%Y-%m-%d %H:%M"),
+            d.source.label()
+        )
+    }
+
+    fn briefing_text(&self) -> String {
+        let Some(d) = &self.data else { return String::new() };
+        let b = &d.briefing;
+        let mut s = format!(
+            "BRIEFING [{}]\nHEADLINE: {}\nNEXT 12H: {}\nCOMMUTE: {}\nRADAR: {}\n",
+            b.source.label(),
+            b.headline,
+            b.next12h,
+            b.commute,
+            b.radar_hint
+        );
+        if b.flags.is_empty() {
+            s.push_str("FLAGS: none\n");
+        } else {
+            s.push_str("FLAGS:\n");
+            for f in &b.flags {
+                s.push_str(&format!("  [{}] {} — {}\n", f.level.tag(), f.title, f.detail));
+            }
+        }
+        if let Some(n) = &b.note {
+            s.push_str(&format!("NOTE: {n}\n"));
+        }
+        if !b.crosscheck.is_empty() {
+            s.push_str("SOURCE CROSS-CHECK:\n");
+            for l in &b.crosscheck {
+                s.push_str("  ");
+                s.push_str(l);
+                s.push('\n');
+            }
+        }
+        s
+    }
+
+    fn sources_text(&self) -> String {
+        let Some(d) = &self.data else { return String::new() };
+        let mut s = format!(
+            "PRIMARY {} ({})\nCROSS-CHECK [{} {}/100] {}\nPREFERRED {}: {}\n",
+            d.source.label(),
+            d.source.tag(),
+            d.crosscheck.confidence.label(),
+            d.crosscheck.score,
+            d.crosscheck.summary,
+            d.crosscheck.preferred.map(|p| p.tag()).unwrap_or_else(|| "none".into()),
+            d.crosscheck.reason
+        );
+        for src in &d.all_sources {
+            s.push_str(&format!("SOURCE {} | {} | {}\n", src.source.tag(), src.source.label(), if src.stale { "cached" } else { "fresh" }));
+        }
+        for (src, e) in &d.source_errors {
+            s.push_str(&format!("UNAVAILABLE {} | {e}\n", src.tag()));
+        }
+        for l in &d.briefing.crosscheck {
+            s.push_str(l);
+            s.push('\n');
+        }
+        if let Some(rs) = self.radar.source {
+            s.push_str(&format!("RADAR SOURCE {}\n", rs.label()));
+        }
+        if let Some(rx) = &self.radar.xcheck {
+            s.push_str(&format!("RADAR CROSS-CHECK [{}] {}\n", rx.status.tag(), rx.note));
+        }
+        s
+    }
+
+    fn point_text(&self) -> String {
+        let Some(p) = &self.point else { return String::new() };
+        let mut s = format!("POINT FORECAST {}\n", p.label);
+        if let (Some(src), Some(w), Some(cc)) = (p.source, &p.weather, &p.crosscheck) {
+            let c = &w.current;
+            s.push_str(&format!(
+                "source {} | confidence {} {}/100 | {} {} | feels {} | wind {} {} | P{}% | cross-check: {}\n",
+                src.label(),
+                cc.confidence.label(),
+                cc.score,
+                crate::wmo::glyph(c.code, c.is_day),
+                format!("{:.1} C", c.temp_c),
+                format!("{:.1} C", c.feels_c),
+                crate::units::compass(c.wind_dir_deg),
+                format!("{:.0} km/h", c.wind_kmh),
+                c.precip_mm,
+                cc.summary
+            ));
+        } else if let Some(e) = &p.error {
+            s.push_str(&format!("error: {e}\n"));
+        }
+        s
+    }
+
+    fn toggle_alert_expanded(&mut self, idx: usize) {
+        if let Some(p) = self.expanded_alerts.iter().position(|x| *x == idx) {
+            self.expanded_alerts.remove(p);
+        } else {
+            self.expanded_alerts.push(idx);
+        }
+    }
+
+    fn remove_location(&mut self, idx: usize) {
+        if self.config.locations.len() <= 1 {
+            self.status = "Cannot remove the last saved location".into();
+            return;
+        }
+        if idx >= self.config.locations.len() {
+            return;
+        }
+        let removed = self.config.locations.remove(idx);
+        self.actions.push(Action::SaveConfig);
+        self.status = format!("Removed {}", removed.name);
+        self.picker_index = self.picker_index.min(self.config.locations.len() - 1);
+        if idx < self.loc_index {
+            self.loc_index -= 1;
+        } else if idx == self.loc_index {
+            let keep = idx.min(self.config.locations.len() - 1);
+            self.loc_index = 0;
+            self.set_location(keep);
+        }
+    }
+
+    fn scroll_active(&mut self, delta: i32) {
+        match self.tab {
+            Tab::Dashboard => {
+                let rows = self.data.as_ref().map(|d| d.weather.next_hours(24).len()).unwrap_or(0);
+                let max = rows.saturating_sub(3) as i32;
+                self.hourly_scroll = (self.hourly_scroll as i32 + delta).clamp(0, max.max(0)) as usize;
+            }
+            Tab::Briefing => {
+                self.briefing_scroll = (self.briefing_scroll as i32 + delta).clamp(0, 80) as u16;
+            }
+            Tab::Alerts => {
+                self.alerts_scroll = (self.alerts_scroll as i32 + delta).clamp(0, 200) as u16;
+            }
+            Tab::Help => {
+                self.help_scroll = (self.help_scroll as i32 + delta).clamp(0, 40) as u16;
+            }
+            Tab::Radar => {}
+        }
+    }
+
+    fn key_menu(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.menu = None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(m) = self.menu.as_mut() {
+                    m.selected = m.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(m) = self.menu.as_mut() {
+                    if !m.items.is_empty() {
+                        m.selected = (m.selected + 1).min(m.items.len() - 1);
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(item) = self.menu.as_ref().and_then(|m| m.items.get(m.selected)).map(|i| i.action.clone()) {
+                    self.run_menu_action(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key_rename(&mut self, key: KeyEvent, idx: usize) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = InputMode::Normal;
+                self.status.clear();
+            }
+            KeyCode::Backspace => {
+                self.add_query.pop();
+            }
+            KeyCode::Enter => {
+                let q = self.add_query.trim().to_string();
+                if q.is_empty() {
+                    self.status = "Name cannot be empty".into();
+                    return;
+                }
+                if let Some(loc) = self.config.locations.get_mut(idx) {
+                    loc.name = q.clone();
+                }
+                self.mode = InputMode::Normal;
+                self.actions.push(Action::SaveConfig);
+                self.status = format!("Renamed location to {q}");
+            }
+            KeyCode::Char(c) => {
+                if self.add_query.chars().count() < 32 && (c.is_alphanumeric() || " -.'".contains(c)) {
+                    self.add_query.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn apply_point_forecast(&mut self, lat: f64, lon: f64, result: Result<ChainResult, String>) {
+        let Some(p) = self.point.as_mut() else { return };
+        if (p.lat - lat).abs() > 1e-6 || (p.lon - lon).abs() > 1e-6 {
+            return;
+        }
+        p.loading = false;
+        match result {
+            Ok(chain) if !chain.sources.is_empty() => {
+                let cc = crosscheck::build_crosscheck(&chain.sources, None, crate::api::now_unix());
+                let primary = cc
+                    .preferred
+                    .and_then(|pr| chain.sources.iter().find(|s| s.source.id == pr.id))
+                    .unwrap_or(&chain.sources[0]);
+                p.source = Some(primary.source);
+                p.weather = Some(primary.data.clone());
+                p.crosscheck = Some(cc);
+                p.source_errors = chain.errors.clone();
+                p.error = None;
+            }
+            Ok(chain) => {
+                p.error = Some(chain.errors.iter().map(|(s, e)| format!("{}: {e}", s.short)).collect::<Vec<_>>().join(" | "));
+            }
+            Err(e) => p.error = Some(e),
+        }
+    }
+
+    fn build_menu(&self, target: &HitTarget) -> (String, Vec<MenuItem>) {
+        let mut items: Vec<MenuItem> = Vec::new();
+        let mut push = |label: &str, action: MenuAction| items.push(MenuItem { label: label.to_string(), action });
+        let radar_point_menu = |items: &mut Vec<MenuItem>, c: usize, r: usize, lat: f64, lon: f64, readonly: String| {
+            let mut p = |label: &str, action: MenuAction| items.push(MenuItem { label: label.to_string(), action });
+            p("Set as radar origin", MenuAction::SetOrigin { lat, lon });
+            p("Forecast at this point", MenuAction::ForecastAt { lat, lon });
+            p("Copy raw cell value", MenuAction::Copy(readonly));
+            p("Copy coordinates", MenuAction::Copy(crate::tactical::fmt_latlon(lat, lon)));
+            p("Recenter on location", MenuAction::Recenter);
+            p("Zoom in", MenuAction::ZoomIn);
+            p("Zoom out", MenuAction::ZoomOut);
+            let _ = (c, r);
+        };
+        match target {
+            HitTarget::Tab(t) => {
+                push(&format!("Open {}", t.title()), MenuAction::Tab(*t));
+                push("Refresh data", MenuAction::Refresh);
+            }
+            HitTarget::RadarCell { col, row } => {
+                let fm = self.current_frame();
+                let (cols, rows) = fm.map(|f| (f.cols, f.rows)).unwrap_or((GRID_COLS, GRID_ROWS));
+                let c = (*col).min(cols.saturating_sub(1));
+                let r = (*row).min(rows.saturating_sub(1));
+                let (lat, lon) = radar::cell_latlon(&self.radar.view, cols, rows, c, r);
+                let readout = self.radar_pin_readout(c, r);
+                let mut its = Vec::new();
+                radar_point_menu(&mut its, c, r, lat, lon, readout);
+                return (format!("RADAR POINT {}", crate::tactical::fmt_latlon(lat, lon)), its);
+            }
+            HitTarget::Panel(PanelKind::RadarScope) => {
+                let lat = self.radar.view.center_lat;
+                let lon = self.radar.view.center_lon;
+                let readout = self.radar_pin_readout(GRID_COLS / 2, GRID_ROWS / 2);
+                let mut its = Vec::new();
+                radar_point_menu(&mut its, GRID_COLS / 2, GRID_ROWS / 2, lat, lon, readout);
+                return ("RADAR SCOPE".into(), its);
+            }
+            HitTarget::Panel(PanelKind::RadarInfo) => {
+                push("Copy radar summary", MenuAction::Copy(self.radar_summary_text()));
+                push("Refresh radar", MenuAction::RefreshRadar);
+                push("Toggle loop", MenuAction::ToggleLoop);
+                push("Toggle sweep", MenuAction::ToggleSweep);
+                push("Recenter on location", MenuAction::Recenter);
+                push("Zoom in", MenuAction::ZoomIn);
+                push("Zoom out", MenuAction::ZoomOut);
+                return ("RADAR INFO".into(), items);
+            }
+            HitTarget::Hour(i) => {
+                push(&format!("Select hour {}", i), MenuAction::SelectHour(*i));
+                push("Copy hour line", MenuAction::Copy(self.hour_line(*i)));
+                push("Copy hourly table", MenuAction::Copy(self.hourly_table()));
+                push("Scroll forecast up", MenuAction::Scroll(-1));
+                push("Scroll forecast down", MenuAction::Scroll(1));
+                return (format!("HOURLY ROW {}", i), items);
+            }
+            HitTarget::Panel(PanelKind::Hourly) => {
+                push("Copy hourly table", MenuAction::Copy(self.hourly_table()));
+                push("Scroll forecast up", MenuAction::Scroll(-1));
+                push("Scroll forecast down", MenuAction::Scroll(1));
+                push("Refresh data", MenuAction::Refresh);
+                return ("HOURLY FORECAST".into(), items);
+            }
+            HitTarget::Day(i) => {
+                push(&format!("Select day {}", i), MenuAction::SelectDay(*i));
+                push("Copy day line", MenuAction::Copy(self.day_line(*i)));
+                push("Copy daily forecast", MenuAction::Copy(self.daily_table()));
+                return (format!("DAILY ROW {}", i), items);
+            }
+            HitTarget::Panel(PanelKind::Daily) => {
+                push("Copy daily forecast", MenuAction::Copy(self.daily_table()));
+                push("Refresh data", MenuAction::Refresh);
+                return ("DAILY FORECAST".into(), items);
+            }
+            HitTarget::AlertRow(i) => {
+                push("Expand / collapse alert", MenuAction::ToggleAlert(*i));
+                push("Open in alerts tab", MenuAction::OpenAlert(*i));
+                push("Copy alert", MenuAction::CopyAlert(*i));
+                push("Copy all alerts", MenuAction::CopyAllAlerts);
+                return (format!("ALERT {}", i + 1), items);
+            }
+            HitTarget::Panel(PanelKind::AlertsStrip) | HitTarget::Panel(PanelKind::AlertDetail) => {
+                if let Some(d) = &self.data {
+                    if self.data.as_ref().map(|x| !x.alerts.is_empty()).unwrap_or(false) {
+                        let first = self.selected_alert.unwrap_or(0).min(d.alerts.len() - 1);
+                        push("Open in alerts tab", MenuAction::OpenAlert(first));
+                        push("Copy all alerts", MenuAction::CopyAllAlerts);
+                    }
+                }
+                push("Refresh data", MenuAction::Refresh);
+                return ("ALERTS".into(), items);
+            }
+            HitTarget::Panel(PanelKind::AlertsList) => {
+                push("Expand all alerts", MenuAction::ExpandAllAlerts(true));
+                push("Collapse all alerts", MenuAction::ExpandAllAlerts(false));
+                push("Copy all alerts", MenuAction::CopyAllAlerts);
+                push("Refresh data", MenuAction::Refresh);
+                return ("ALERTS LIST".into(), items);
+            }
+            HitTarget::Panel(PanelKind::Current) => {
+                push("Copy current conditions", MenuAction::Copy(self.current_text()));
+                push("Refresh data", MenuAction::Refresh);
+                push("Refresh radar", MenuAction::RefreshRadar);
+                return ("CURRENT CONDITIONS".into(), items);
+            }
+            HitTarget::Panel(PanelKind::Briefing) | HitTarget::Panel(PanelKind::Intel) => {
+                push("Copy briefing", MenuAction::Copy(self.briefing_text()));
+                push("Copy source chain + cross-check", MenuAction::Copy(self.sources_text()));
+                push("Refresh data", MenuAction::Refresh);
+                return ("BRIEFING".into(), items);
+            }
+            HitTarget::Panel(PanelKind::CrossCheck) | HitTarget::Panel(PanelKind::Sources) => {
+                push("Copy source chain + cross-check", MenuAction::Copy(self.sources_text()));
+                push("Refresh data", MenuAction::Refresh);
+                push("Refresh radar", MenuAction::RefreshRadar);
+                return ("SOURCES / CROSS-CHECK".into(), items);
+            }
+            HitTarget::Panel(PanelKind::Banner) => {
+                if self.data.as_ref().map(|d| !d.alerts.is_empty()).unwrap_or(false) {
+                    push("Open alert", MenuAction::OpenAlert(0));
+                    push("Copy alert", MenuAction::CopyAlert(0));
+                    push("Copy all alerts", MenuAction::CopyAllAlerts);
+                } else {
+                    push("Open alerts tab", MenuAction::Tab(Tab::Alerts));
+                }
+                push("Refresh data", MenuAction::Refresh);
+                return ("ALERT BANNER".into(), items);
+            }
+            HitTarget::Panel(PanelKind::Header) => {
+                push("Refresh data", MenuAction::Refresh);
+                push("Refresh radar", MenuAction::RefreshRadar);
+                push("Locations…", MenuAction::OpenLocations);
+                push("Switch theme (amber/green)", MenuAction::ToggleTheme);
+                push("Toggle radar sweep", MenuAction::ToggleSweep);
+                push("Toggle radar loop", MenuAction::ToggleLoop);
+                push("Help", MenuAction::Tab(Tab::Help));
+                return ("CONSOLE".into(), items);
+            }
+            HitTarget::LocationRow(i) => {
+                push("Switch to location", MenuAction::SwitchLocation(*i));
+                push("Rename location…", MenuAction::RenameLocation(*i));
+                push("Remove location", MenuAction::RemoveLocation(*i));
+                push("Add location…", MenuAction::AddLocation);
+                return (format!("LOCATION {}", i + 1), items);
+            }
+            HitTarget::Panel(PanelKind::Locations) => {
+                let i = self.loc_index;
+                push("Open location list", MenuAction::OpenLocations);
+                push("Rename current location…", MenuAction::RenameLocation(i));
+                push("Remove current location", MenuAction::RemoveLocation(i));
+                push("Add location…", MenuAction::AddLocation);
+                return ("LOCATIONS".into(), items);
+            }
+            HitTarget::Panel(PanelKind::Status) => {
+                push("Refresh data", MenuAction::Refresh);
+                push("Refresh radar", MenuAction::RefreshRadar);
+                push("Copy status line", MenuAction::Copy(self.status.clone()));
+                push("Help", MenuAction::Tab(Tab::Help));
+                return ("STATUS".into(), items);
+            }
+            HitTarget::Panel(PanelKind::Help) => {
+                push("Open dashboard", MenuAction::Tab(Tab::Dashboard));
+                push("Locations…", MenuAction::OpenLocations);
+                push("Switch theme (amber/green)", MenuAction::ToggleTheme);
+                return ("HELP".into(), items);
+            }
+            HitTarget::PointPopup | HitTarget::Panel(PanelKind::PointPopup) => {
+                push("Copy point forecast", MenuAction::Copy(self.point_text()));
+                push("Close popup", MenuAction::ClosePopup);
+                return ("POINT FORECAST".into(), items);
+            }
+            HitTarget::MenuItem(_) | HitTarget::Panel(PanelKind::General) => {
+                push("Refresh data", MenuAction::Refresh);
+                push("Refresh radar", MenuAction::RefreshRadar);
+                push("Locations…", MenuAction::OpenLocations);
+                push("Switch theme (amber/green)", MenuAction::ToggleTheme);
+                push("Help", MenuAction::Tab(Tab::Help));
+                return ("CONSOLE".into(), items);
+            }
+        }
+        let title = "MENU".to_string();
+        (title, items)
+    }
+
+    fn radar_summary_text(&self) -> String {
+        let src = self.radar.source.map(|s| s.label()).unwrap_or_else(|| "radar not loaded".into());
+        let mut s = format!("RADAR {} | view centre {} | {}\n", src, crate::tactical::fmt_latlon(self.radar.view.center_lat, self.radar.view.center_lon), self.radar.view.span_label(GRID_COLS));
+        if let Some(an) = &self.radar.analysis {
+            s.push_str(&format!(
+                "coverage {:.1}% | peak {} | at location {} | nearest {} | track {:?} | ETA {} min | frame {}\n",
+                an.coverage_pct,
+                radar::level_label(an.max_level),
+                radar::level_label(an.at_location_level),
+                an.nearest_km.map(|k| format!("{k:.0} km")).unwrap_or_else(|| "none".into()),
+                an.track,
+                an.precip_eta_min.map(|m| format!("{m:.0}")).unwrap_or_else(|| "-".into()),
+                crate::tactical::fmt_utc(an.frame_time)
+            ));
+        }
+        if let Some(x) = &self.radar.xcheck {
+            s.push_str(&format!("coverage cross-check [{}] {}\n", x.status.tag(), x.note));
+        }
+        if let Some((lat, lon)) = self.radar_pin {
+            s.push_str(&format!("pin {} | {}\n", crate::tactical::fmt_latlon(lat, lon), self.radar_pin_readout_at(lat, lon)));
+        }
+        s
+    }
+
+    fn radar_pin_readout_at(&self, lat: f64, lon: f64) -> String {
+        match radar::location_cell(&self.radar.view, GRID_COLS, GRID_ROWS, lat, lon) {
+            Some((c, r)) => self.radar_pin_readout(c, r),
+            None => format!("{} is outside the current radar view", crate::tactical::fmt_latlon(lat, lon)),
+        }
+    }
+
+    fn open_menu(&mut self, x: u16, y: u16, target: HitTarget) {
+        let (title, items) = self.build_menu(&target);
+        if items.is_empty() {
+            return;
+        }
+        self.menu = Some(ContextMenu { x, y, title, items, selected: 0 });
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction) {
+        self.menu = None;
+        match action {
+            MenuAction::None | MenuAction::CloseMenu => {}
+            MenuAction::Copy(text) => {
+                self.status = format!("Copied {} chars (OSC 52)", text.chars().count());
+                self.actions.push(Action::CopyText(text));
+            }
+            MenuAction::SetOrigin { lat, lon } => {
+                self.radar.view.recenter(lat, lon);
+                self.radar_pin = Some((lat, lon));
+                self.status = format!("Origin set {}", crate::tactical::fmt_latlon(lat, lon));
+                self.invalidate_radar();
+            }
+            MenuAction::ForecastAt { lat, lon } => {
+                let here = self.active_location().clone();
+                let loc = SavedLocation {
+                    name: format!("PIN {}", crate::tactical::fmt_latlon(lat, lon)),
+                    region: String::new(),
+                    country: String::new(),
+                    country_code: crate::sources::guess_country(lat, lon).to_string(),
+                    latitude: lat,
+                    longitude: lon,
+                    timezone: here.timezone.clone(),
+                };
+                self.point = Some(PointForecast {
+                    lat,
+                    lon,
+                    label: crate::tactical::fmt_latlon(lat, lon),
+                    loading: true,
+                    source: None,
+                    weather: None,
+                    crosscheck: None,
+                    error: None,
+                    source_errors: Vec::new(),
+                });
+                self.actions.push(Action::PointForecast { lat, lon, loc });
+            }
+            MenuAction::ZoomIn => {
+                self.radar.view.zoom_in();
+                self.invalidate_radar();
+            }
+            MenuAction::ZoomOut => {
+                self.radar.view.zoom_out();
+                self.invalidate_radar();
+            }
+            MenuAction::Recenter => {
+                let loc = self.active_location().clone();
+                self.radar.view.recenter(loc.latitude, loc.longitude);
+                self.invalidate_radar();
+            }
+            MenuAction::Refresh => {
+                self.actions.push(Action::FetchData);
+                self.actions.push(Action::RefreshRadar);
+                self.status = "Refreshing…".into();
+            }
+            MenuAction::RefreshRadar => {
+                self.actions.push(Action::RefreshRadar);
+                self.status = "Refreshing radar…".into();
+            }
+            MenuAction::ToggleLoop => {
+                self.radar.playing = !self.radar.playing;
+                self.anim_accum_ms = 0;
+            }
+            MenuAction::ToggleSweep => {
+                self.config.sweep = !self.config.sweep;
+                self.status = format!("Sweep {}", if self.config.sweep { "ON" } else { "OFF" });
+            }
+            MenuAction::ToggleTheme => self.toggle_theme(),
+            MenuAction::SwitchLocation(i) => {
+                self.mode = InputMode::Normal;
+                self.status.clear();
+                self.set_tab(Tab::Dashboard);
+                self.set_location(i);
+            }
+            MenuAction::RenameLocation(i) => {
+                self.mode = InputMode::RenameLocation(i);
+                self.add_query = self.config.locations.get(i).map(|l| l.name.clone()).unwrap_or_default();
+                self.add_busy = false;
+                self.status = "Rename location: type a new name, Enter saves, Esc cancels".into();
+            }
+            MenuAction::RemoveLocation(i) => self.remove_location(i),
+            MenuAction::AddLocation => {
+                self.mode = InputMode::AddLocation;
+                self.add_query.clear();
+                self.add_busy = false;
+                self.status = "Type a place name and press Enter (Esc cancels)".into();
+            }
+            MenuAction::OpenLocations => {
+                self.mode = InputMode::LocationPicker;
+                self.picker_index = self.loc_index;
+                self.status = "Select a location: Enter use · a add · x remove · Esc cancel".into();
+            }
+            MenuAction::OpenAlert(i) => {
+                self.selected_alert = Some(i);
+                if !self.expanded_alerts.contains(&i) {
+                    self.expanded_alerts.push(i);
+                }
+                self.set_tab(Tab::Alerts);
+                self.alerts_scroll = 0;
+            }
+            MenuAction::ToggleAlert(i) => {
+                self.toggle_alert_expanded(i);
+                self.selected_alert = Some(i);
+            }
+            MenuAction::ExpandAllAlerts(b) => {
+                self.expanded_alerts.clear();
+                if b {
+                    let n = self.data.as_ref().map(|d| d.alerts.len()).unwrap_or(0);
+                    self.expanded_alerts.extend(0..n);
+                }
+            }
+            MenuAction::CopyAlert(i) => {
+                if let Some(a) = self.data.as_ref().and_then(|d| d.alerts.get(i)) {
+                    self.status = "Copied alert (OSC 52)".into();
+                    self.actions.push(Action::CopyText(format_alert(a)));
+                }
+            }
+            MenuAction::CopyAllAlerts => {
+                if let Some(d) = self.data.as_ref() {
+                    let text = d.alerts.iter().map(format_alert).collect::<Vec<_>>().join("\n");
+                    self.status = "Copied alerts (OSC 52)".into();
+                    self.actions.push(Action::CopyText(text));
+                }
+            }
+            MenuAction::SelectHour(i) => {
+                self.selected_hour = i;
+                self.status = format!("Hour selected: {}", self.hour_summary(i));
+            }
+            MenuAction::SelectDay(i) => self.selected_day = i,
+            MenuAction::Scroll(d) => self.scroll_active(d),
+            MenuAction::Tab(t) => self.set_tab(t),
+            MenuAction::ClosePopup => self.point = None,
+        }
+    }
+
+    fn click_target(&mut self, x: u16, y: u16) {
+        let Some(target) = self.hits.hit(x, y) else { return };
+        match target {
+            HitTarget::Tab(t) => self.set_tab(t),
+            HitTarget::RadarCell { col, row } => {
+                self.pin_at_cell(col, row);
+                self.drag = Some(DragState { last_col: x, last_row: y, moved: false, radar: true });
+            }
+            HitTarget::Panel(PanelKind::RadarScope) => {
+                self.drag = Some(DragState { last_col: x, last_row: y, moved: false, radar: true });
+            }
+            HitTarget::Hour(i) => {
+                self.selected_hour = i;
+                self.status = format!("Hour selected: {}", self.hour_summary(i));
+            }
+            HitTarget::Day(i) => {
+                self.selected_day = i;
+                self.status = format!("Day selected: {}", self.day_line(i).chars().take(80).collect::<String>());
+            }
+            HitTarget::AlertRow(i) => {
+                self.toggle_alert_expanded(i);
+                self.selected_alert = Some(i);
+            }
+            HitTarget::LocationRow(i) => {
+                self.mode = InputMode::Normal;
+                self.status.clear();
+                self.set_tab(Tab::Dashboard);
+                self.set_location(i);
+            }
+            HitTarget::Panel(PanelKind::Banner) => self.set_tab(Tab::Alerts),
+            HitTarget::Panel(PanelKind::Locations) => {
+                self.mode = InputMode::LocationPicker;
+                self.picker_index = self.loc_index;
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_zoom(&mut self, zoom_in: bool) {
+        if zoom_in {
+            self.radar.view.zoom_in();
+        } else {
+            self.radar.view.zoom_out();
+        }
+        self.invalidate_radar();
+    }
+
+    /// Mouse handling: SGR events arrive already parsed by crossterm.
+    pub fn handle_mouse(&mut self, m: MouseEvent) {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let (x, y) = (m.column, m.row);
+        match m.kind {
+            MouseEventKind::Moved => {
+                self.hover = self.hits.hit(x, y);
+                if let Some(menu) = self.menu.as_mut() {
+                    if let Some(HitTarget::MenuItem(i)) = self.hover {
+                        menu.selected = i.min(menu.items.len().saturating_sub(1));
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.menu.is_some() {
+                    if let Some(HitTarget::MenuItem(i)) = self.hits.hit(x, y) {
+                        if let Some(item) = self.menu.as_ref().and_then(|m| m.items.get(i)).map(|it| it.action.clone()) {
+                            self.run_menu_action(item);
+                        }
+                    } else {
+                        self.menu = None;
+                    }
+                    return;
+                }
+                if self.point.is_some() {
+                    if self.hits.hit(x, y) != Some(HitTarget::PointPopup) {
+                        self.point = None;
+                    }
+                    return;
+                }
+                if self.mode != InputMode::Normal {
+                    if matches!(self.mode, InputMode::LocationPicker) {
+                        if let Some(HitTarget::LocationRow(i)) = self.hits.hit(x, y) {
+                            self.mode = InputMode::Normal;
+                            self.status.clear();
+                            self.set_tab(Tab::Dashboard);
+                            self.set_location(i);
+                        }
+                    }
+                    return;
+                }
+                self.click_target(x, y);
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if self.point.is_some() {
+                    self.point = None;
+                    return;
+                }
+                if let Some(target) = self.hits.hit(x, y) {
+                    self.open_menu(x, y, target);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                if matches!(self.hits.hit(x, y), Some(HitTarget::RadarCell { .. }) | Some(HitTarget::Panel(PanelKind::RadarScope))) {
+                    let loc = self.active_location().clone();
+                    self.radar.view.recenter(loc.latitude, loc.longitude);
+                    self.invalidate_radar();
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.mode != InputMode::Normal || self.menu.is_some() || self.point.is_some() {
+                    return;
+                }
+                let Some(drag) = self.drag.as_mut() else { return };
+                if !drag.radar {
+                    return;
+                }
+                let dx = x as i32 - drag.last_col as i32;
+                let dy = y as i32 - drag.last_row as i32;
+                if dx != 0 || dy != 0 {
+                    drag.last_col = x;
+                    drag.last_row = y;
+                    drag.moved = true;
+                    // Dragging the map right moves the view centre west; dragging down moves it north.
+                    self.radar.view.pan(-dx, dy);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(drag) = self.drag.take() {
+                    if drag.radar && drag.moved {
+                        self.invalidate_radar();
+                        self.status = format!(
+                            "Radar panned to {} ({})",
+                            crate::tactical::fmt_latlon(self.radar.view.center_lat, self.radar.view.center_lon),
+                            self.radar.view.span_label(GRID_COLS)
+                        );
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if matches!(self.hits.hit(x, y), Some(HitTarget::RadarCell { .. }) | Some(HitTarget::Panel(PanelKind::RadarScope))) {
+                    self.mouse_zoom(true);
+                } else if self.menu.is_none() && self.mode == InputMode::Normal {
+                    self.scroll_active(-2);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if matches!(self.hits.hit(x, y), Some(HitTarget::RadarCell { .. }) | Some(HitTarget::Panel(PanelKind::RadarScope))) {
+                    self.mouse_zoom(false);
+                } else if self.menu.is_none() && self.mode == InputMode::Normal {
+                    self.scroll_active(2);
+                }
+            }
+            MouseEventKind::ScrollLeft => {
+                self.scroll_active(-2);
+            }
+            MouseEventKind::ScrollRight => {
+                self.scroll_active(2);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bearing_between(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let p1 = lat1.to_radians();
+    let p2 = lat2.to_radians();
+    let dl = (lon2 - lon1).to_radians();
+    let east = dl.sin() * p2.cos();
+    let north = p1.cos() * p2.sin() - p1.sin() * p2.cos() * dl.cos();
+    radar::bearing_deg(east, north)
+}
+
+fn format_alert(a: &crate::api::alerts::Alert) -> String {
+    let mut s = format!(
+        "[{} · {}] {}\nAreas: {}\nExpires: {}  Ends: {}\nHeadline: {}\n",
+        a.source, a.severity, a.event, a.areas, a.expires, a.ends, a.headline
+    );
+    if !a.description.is_empty() {
+        s.push_str(&format!("Description: {}\n", a.description));
+    }
+    if !a.instruction.is_empty() {
+        s.push_str(&format!("Instruction: {}\n", a.instruction));
+    }
+    s
 }
 
 /// Grid size used for radar sampling (the UI crops it to the terminal area).

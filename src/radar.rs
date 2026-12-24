@@ -137,6 +137,16 @@ pub fn tiles_needed(view: &RadarView, cols: usize, rows: usize) -> Vec<(u8, u32,
     out
 }
 
+/// Geographic position (lat, lon) of the centre of grid cell (col, row).
+pub fn cell_latlon(view: &RadarView, cols: usize, rows: usize, col: usize, row: usize) -> (f64, f64) {
+    let km = view.cell_km();
+    let east = (col as f64 + 0.5 - cols as f64 / 2.0) * km;
+    let north = (rows as f64 / 2.0 - (row as f64 + 0.5)) * km;
+    let lat = (view.center_lat + north / 111.32).clamp(-85.0, 85.0);
+    let lon = wrap_lon(view.center_lon + east / (111.32 * view.center_lat.to_radians().cos().max(0.15)));
+    (lat, lon)
+}
+
 /// Terminal cell (col, row) that holds the given point, if it is inside the view.
 pub fn location_cell(view: &RadarView, cols: usize, rows: usize, lat: f64, lon: f64) -> Option<(usize, usize)> {
     let z = view.tile_zoom();

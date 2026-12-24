@@ -473,9 +473,31 @@ async fn build_radar(
 // ---------- TUI ----------
 
 async fn run_tui(app: &mut App, client: &reqwest::Client, cache: &Cache) -> Result<(), String> {
+    use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+    use ratatui::crossterm::execute;
+
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AppEvent>();
     let (radar_tx, radar_rx) = watch::channel::<Option<RadarRequest>>(None);
     tokio::spawn(radar_worker(client.clone(), cache.clone(), radar_rx, ev_tx.clone()));
+
+    let mouse_on = app.config.mouse;
+    let mut terminal = ratatui::init();
+    if mouse_on {
+        // crossterm enables SGR mouse reporting (1006) plus button/drag/move tracking.
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    }
+    // Restore the terminal on panic: mouse capture off, cursor back, main screen.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(
+            std::io::stdout(),
+            DisableMouseCapture,
+            ratatui::crossterm::cursor::Show,
+            ratatui::crossterm::terminal::LeaveAlternateScreen
+        );
+        ratatui::restore();
+        prev_hook(info);
+    }));
 
     // Input thread: blocking crossterm reads go straight into the event channel.
     let input_tx = ev_tx.clone();
@@ -489,6 +511,11 @@ async fn run_tui(app: &mut App, client: &reqwest::Client, cache: &Cache) -> Resu
                     break;
                 }
             }
+            Ok(Event::Mouse(m)) => {
+                if input_tx.send(AppEvent::Mouse(m)).is_err() {
+                    break;
+                }
+            }
             Ok(Event::Resize(w, h)) => {
                 if input_tx.send(AppEvent::Resize(w, h)).is_err() {
                     break;
@@ -499,11 +526,18 @@ async fn run_tui(app: &mut App, client: &reqwest::Client, cache: &Cache) -> Resu
         }
     });
 
-    let mut terminal = ratatui::init();
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let start = std::time::Instant::now();
     let mut run_err: Option<String> = None;
+
+    // Quit cleanly on termination signals too; the terminal is restored below.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("signal handler: {e}"))?;
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|e| format!("signal handler: {e}"))?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| format!("signal handler: {e}"))?;
 
     loop {
         // Initial actions (first load) and any queued before the loop.
@@ -518,14 +552,24 @@ async fn run_tui(app: &mut App, client: &reqwest::Client, cache: &Cache) -> Resu
         tokio::select! {
             maybe = ev_rx.recv() => {
                 match maybe {
-                    Some(ev) => handle_event(ev, app),
+                    Some(ev) => {
+                        handle_event(ev, app);
+                        // Apply queued actions right after input so clicks feel immediate.
+                        drain_actions(app, client, cache, &ev_tx, &radar_tx);
+                    }
                     None => break,
                 }
             }
+            _ = sigterm.recv() => { app.quit = true; break; }
+            _ = sighup.recv() => { app.quit = true; break; }
+            _ = sigint.recv() => { app.quit = true; break; }
             _ = ticker.tick() => {
                 app.on_tick(start.elapsed().as_millis() as i64);
             }
         }
+    }
+    if mouse_on {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
     }
     ratatui::restore();
     match run_err {
@@ -537,11 +581,13 @@ async fn run_tui(app: &mut App, client: &reqwest::Client, cache: &Cache) -> Resu
 fn handle_event(ev: AppEvent, app: &mut App) {
     match ev {
         AppEvent::Key(k) => app.handle_key(k),
+        AppEvent::Mouse(m) => app.handle_mouse(m),
         AppEvent::Resize(_, _) => {}
         AppEvent::Refreshed { loc_key, seq, weather, alerts } => app.apply_refreshed(loc_key, seq, weather, alerts),
         AppEvent::Model { loc_key, seq, briefing } => app.apply_model(loc_key, seq, briefing),
         AppEvent::Radar { loc_key, view, result } => app.apply_radar(loc_key, view, result),
         AppEvent::Geocode { query, result } => app.apply_geocode(query, result),
+        AppEvent::Point { lat, lon, result } => app.apply_point_forecast(lat, lon, result),
         AppEvent::Tick(_) => {}
     }
 }
@@ -575,8 +621,38 @@ fn drain_actions(
                 }
             }
             Action::Geocode(q) => spawn_geocode(client, q, tx),
+            Action::CopyText(text) => {
+                // OSC 52: terminal sets the clipboard; works locally and over SSH.
+                use std::io::Write;
+                let seq = weather_tui::clipboard::osc52(&text);
+                let mut out = std::io::stdout();
+                let _ = out.write_all(seq.as_bytes());
+                let _ = out.flush();
+            }
+            Action::PointForecast { lat, lon, loc } => spawn_point_forecast(client.clone(), cache.clone(), loc, lat, lon, tx.clone()),
         }
     }
+}
+
+fn spawn_point_forecast(
+    client: reqwest::Client,
+    cache: Cache,
+    loc: SavedLocation,
+    lat: f64,
+    lon: f64,
+    tx: mpsc::UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        let now = now_unix();
+        let chain = sources::fetch_forecast_sources(&client, &cache, &loc, true, now).await;
+        let result = if chain.sources.is_empty() {
+            let msg = chain.errors.iter().map(|(s, e)| format!("{}: {e}", s.name)).collect::<Vec<_>>().join(" | ");
+            Err(format!("all forecast sources failed ({msg})"))
+        } else {
+            Ok(chain)
+        };
+        let _ = tx.send(AppEvent::Point { lat, lon, result });
+    });
 }
 
 // ---------- --print mode ----------

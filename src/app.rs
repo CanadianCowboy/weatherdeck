@@ -125,6 +125,7 @@ impl RadarState {
 pub struct RadarRequest {
     pub loc: SavedLocation,
     pub view: RadarView,
+    pub product: crate::config::RadarProduct,
     /// Prefer official GeoMet radar when it covers the view.
     pub official_first: bool,
 }
@@ -300,6 +301,15 @@ pub struct App {
     pub drag: Option<DragState>,
     pub point: Option<PointForecast>,
     pub help_scroll: u16,
+    /// Cached map underlay raster for the current view + style.
+    pub map_cache: Option<MapCacheEntry>,
+}
+
+/// Cached map underlay for one view/style combination.
+#[derive(Debug, Clone)]
+pub struct MapCacheEntry {
+    pub key: (u64, u64, u8, crate::config::MapSetting),
+    pub render: crate::mapdata::MapRender,
 }
 
 impl App {
@@ -344,6 +354,7 @@ impl App {
             drag: None,
             point: None,
             help_scroll: 0,
+            map_cache: None,
             config,
         };
         app.actions.push(Action::FetchData);
@@ -383,6 +394,7 @@ impl App {
         let req = RadarRequest {
             loc: self.active_location().clone(),
             view: self.radar.view,
+            product: self.config.radar_product,
             official_first: self.config.official_first,
         };
         self.radar.loading = true;
@@ -650,6 +662,7 @@ impl App {
                     latitude: first.latitude,
                     longitude: first.longitude,
                     timezone: first.timezone,
+                    home: false,
                 };
                 let key = new_loc.key();
                 let existing = self.config.locations.iter().position(|l| l.key() == key);
@@ -935,6 +948,28 @@ impl App {
             ThemeSetting::Green => ThemeSetting::Amber,
         };
         self.status = format!("Theme: {:?}", self.config.theme);
+    }
+
+    /// Return the map underlay raster for the current radar view and style,
+    /// recomputing it only when the view or the map style changed.
+    pub fn ensure_map_layer(&mut self) -> &crate::mapdata::MapRender {
+        let key = (
+            self.radar.view.center_lat.to_bits(),
+            self.radar.view.center_lon.to_bits(),
+            self.radar.view.zoom,
+            self.config.map,
+        );
+        let stale = self.map_cache.as_ref().map(|c| c.key != key).unwrap_or(true);
+        if stale {
+            let render = crate::mapdata::embedded().render(
+                &self.radar.view,
+                GRID_COLS,
+                GRID_ROWS,
+                self.config.map,
+            );
+            self.map_cache = Some(MapCacheEntry { key, render });
+        }
+        &self.map_cache.as_ref().expect("map cache filled above").render
     }
 
     pub fn current_frame(&self) -> Option<&SampledFrame> {
@@ -1563,6 +1598,7 @@ impl App {
                     latitude: lat,
                     longitude: lon,
                     timezone: here.timezone.clone(),
+                    home: false,
                 };
                 self.point = Some(PointForecast {
                     lat,

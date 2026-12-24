@@ -31,6 +31,92 @@ impl Default for ThemeSetting {
     }
 }
 
+/// Map underlay style under the radar echo.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MapSetting {
+    Off,
+    Coast,
+    Borders,
+    Full,
+}
+
+impl Default for MapSetting {
+    fn default() -> Self {
+        MapSetting::Full
+    }
+}
+
+impl MapSetting {
+    pub fn label(self) -> &'static str {
+        match self {
+            MapSetting::Off => "OFF",
+            MapSetting::Coast => "COAST",
+            MapSetting::Borders => "BORDERS",
+            MapSetting::Full => "FULL",
+        }
+    }
+}
+
+/// Which radar layer to show.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RadarProduct {
+    Composite,
+    Rain,
+    Snow,
+}
+
+impl Default for RadarProduct {
+    fn default() -> Self {
+        RadarProduct::Composite
+    }
+}
+
+impl RadarProduct {
+    pub fn label(self) -> &'static str {
+        match self {
+            RadarProduct::Composite => "COMPOSITE",
+            RadarProduct::Rain => "RAIN",
+            RadarProduct::Snow => "SNOW",
+        }
+    }
+}
+
+/// Radar loop playback speed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AnimSpeed {
+    Slow,
+    Normal,
+    Fast,
+}
+
+impl Default for AnimSpeed {
+    fn default() -> Self {
+        AnimSpeed::Normal
+    }
+}
+
+impl AnimSpeed {
+    pub fn label(self) -> &'static str {
+        match self {
+            AnimSpeed::Slow => "SLOW",
+            AnimSpeed::Normal => "NORMAL",
+            AnimSpeed::Fast => "FAST",
+        }
+    }
+
+    /// Milliseconds per radar frame.
+    pub fn frame_ms(self) -> i64 {
+        match self {
+            AnimSpeed::Slow => 1000,
+            AnimSpeed::Normal => 450,
+            AnimSpeed::Fast => 220,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AiBackendSetting {
@@ -61,6 +147,9 @@ pub struct SavedLocation {
     pub longitude: f64,
     #[serde(default)]
     pub timezone: String,
+    /// True for the home station chosen by auto-detection.
+    #[serde(default)]
+    pub home: bool,
 }
 
 impl SavedLocation {
@@ -90,6 +179,7 @@ impl SavedLocation {
             latitude: 49.8951,
             longitude: -97.1384,
             timezone: "America/Winnipeg".into(),
+            home: false,
         }
     }
 }
@@ -138,6 +228,12 @@ pub struct Config {
     pub sweep: bool,
     /// Capture mouse events (SGR mode). Keyboard always works.
     pub mouse: bool,
+    /// Map underlay under the radar echo: off | coast | borders | full.
+    pub map: MapSetting,
+    /// Radar layer: composite (rain+snow) | rain | snow.
+    pub radar_product: RadarProduct,
+    /// Radar loop playback speed: slow | normal | fast.
+    pub anim_speed: AnimSpeed,
     pub locations: Vec<SavedLocation>,
     pub ai: AiConfig,
 }
@@ -154,6 +250,9 @@ impl Default for Config {
             official_first: true,
             sweep: true,
             mouse: true,
+            map: MapSetting::Full,
+            radar_product: RadarProduct::Composite,
+            anim_speed: AnimSpeed::Normal,
             locations: vec![SavedLocation::winnipeg()],
             ai: AiConfig::default(),
         }

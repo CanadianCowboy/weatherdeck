@@ -15,6 +15,9 @@ pub const MAX_ZOOM: u8 = 5;
 pub const MIN_ZOOM: u8 = 0;
 pub const COARSE_W: usize = 24;
 pub const COARSE_H: usize = 12;
+/// Echo kind per half-cell: 1 = rain, 2 = snow.
+pub const KIND_RAIN: u8 = 1;
+pub const KIND_SNOW: u8 = 2;
 
 const EARTH_CIRCUMFERENCE_KM: f64 = 40_075.017;
 
@@ -192,6 +195,59 @@ pub fn classify_rgba(px: [u8; 4]) -> u8 {
     level.clamp(1, 5)
 }
 
+/// Heuristic echo kind from a generic radar pixel: blue/white family = snow,
+/// everything else = rain. GeoMet frames carry exact kinds from the layer.
+pub fn kind_from_rgba(px: [u8; 4]) -> u8 {
+    if px[3] < 20 {
+        return 0;
+    }
+    let (r, g, b) = (px[0] as i32, px[1] as i32, px[2] as i32);
+    if (b > r + 25 && b + 15 >= g) || (r > 215 && g > 215 && b > 215) {
+        KIND_SNOW
+    } else {
+        KIND_RAIN
+    }
+}
+
+/// Display colour for an echo half-block. Rain uses the classic blue ->
+/// green -> yellow -> orange -> red ramp; snow uses a pale cyan -> blue ->
+/// violet -> magenta ramp so the two are easy to tell apart. Weak echo (level
+/// 1) is kept bright against the dark background.
+pub fn echo_color(level: u8, kind: u8) -> [u8; 3] {
+    if level == 0 {
+        return [6, 10, 16];
+    }
+    if kind == KIND_SNOW {
+        match level {
+            1 => [210, 245, 255],
+            2 => [120, 222, 250],
+            3 => [120, 175, 255],
+            4 => [190, 120, 255],
+            _ => [255, 110, 220],
+        }
+    } else {
+        match level {
+            1 => [70, 155, 255],
+            2 => [0, 220, 110],
+            3 => [255, 225, 50],
+            4 => [255, 135, 30],
+            _ => [255, 50, 70],
+        }
+    }
+}
+
+/// dBZ-like class label for an echo level (1..5).
+pub fn dbz_class(level: u8) -> &'static str {
+    match level {
+        1 => "<20",
+        2 => "20-30",
+        3 => "30-40",
+        4 => "40-50",
+        5 => "50+",
+        _ => "0",
+    }
+}
+
 /// Approximate precipitation level from an ECCC GeoMet radar pixel (opaque
 /// colour ramp: light blue/white = snow or very light rain, green = light
 /// rain, yellow = moderate, orange/red = heavy, magenta/purple = very heavy).
@@ -279,6 +335,9 @@ pub struct SampledFrame {
     /// Intensity level (0..5) per half-cell, from the source's own classifier.
     /// Empty in hand-built frames, which fall back to `classify_rgba`.
     pub levels: Vec<u8>,
+    /// Echo kind per half-cell (`KIND_RAIN` / `KIND_SNOW`, 0 = none).
+    /// Empty in hand-built frames, which fall back to `kind_from_rgba`.
+    pub kinds: Vec<u8>,
     /// Coarse level sums used for motion estimation.
     pub coarse: Vec<f32>,
     pub cell_km: f64,
@@ -288,16 +347,55 @@ pub struct SampledFrame {
 }
 
 impl SampledFrame {
+    /// Level (0..5) of one half-cell pixel (index = (row * 2 + seg) * cols + col).
+    pub fn half_level(&self, idx: usize) -> u8 {
+        if self.levels.len() == self.segs.len() {
+            self.levels[idx]
+        } else {
+            self.segs.get(idx).copied().flatten().map(classify_rgba).unwrap_or(0)
+        }
+    }
+
+    /// Kind (rain/snow) of one half-cell pixel.
+    pub fn half_kind(&self, idx: usize) -> u8 {
+        if self.kinds.len() == self.segs.len() && self.levels.len() == self.segs.len() {
+            let k = self.kinds[idx];
+            if k != 0 || self.levels[idx] == 0 {
+                return k;
+            }
+        }
+        self.segs.get(idx).copied().flatten().map(kind_from_rgba).unwrap_or(0)
+    }
+
     /// Level (0..5) of a terminal cell: the stronger of its two half-block pixels.
     pub fn cell_level(&self, col: usize, row: usize) -> u8 {
-        if self.levels.len() == self.segs.len() {
-            let top = self.levels[(row * 2) * self.cols + col];
-            let bottom = self.levels[(row * 2 + 1) * self.cols + col];
-            return top.max(bottom);
+        let top = (row * 2) * self.cols + col;
+        let bottom = (row * 2 + 1) * self.cols + col;
+        self.half_level(top).max(self.half_level(bottom))
+    }
+
+    /// Kind (rain/snow) of a cell: kind of the stronger half-block pixel.
+    pub fn cell_kind(&self, col: usize, row: usize) -> u8 {
+        let top = (row * 2) * self.cols + col;
+        let bot = (row * 2 + 1) * self.cols + col;
+        let (tl, bl) = (self.half_level(top), self.half_level(bot));
+        if tl == 0 && bl == 0 {
+            return 0;
         }
-        let top = self.segs[(row * 2) * self.cols + col].map(classify_rgba).unwrap_or(0);
-        let bottom = self.segs[(row * 2 + 1) * self.cols + col].map(classify_rgba).unwrap_or(0);
-        top.max(bottom)
+        if tl >= bl { self.half_kind(top) } else { self.half_kind(bot) }
+    }
+
+    /// Number of terminal cells whose strongest echo has this kind.
+    pub fn cells_kind_count(&self, kind: u8) -> usize {
+        let mut n = 0;
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                if self.cell_level(col, row) > 0 && self.cell_kind(col, row) == kind {
+                    n += 1;
+                }
+            }
+        }
+        n
     }
 
     /// Ground position of a cell center relative to view center: (east km, north km).
@@ -329,12 +427,31 @@ pub fn sample_frame<'a, F>(
 where
     F: Fn(u8, u32, u32) -> Option<&'a Tile>,
 {
+    sample_frame_product(view, cols, rows, time, is_forecast, get_tile, crate::config::RadarProduct::Composite)
+}
+
+/// Sample RainViewer tiles, filtered by the selected radar product. RainViewer
+/// has one mixed layer, so `Rain` / `Snow` keep cells by the colour heuristic.
+pub fn sample_frame_product<'a, F>(
+    view: &RadarView,
+    cols: usize,
+    rows: usize,
+    time: i64,
+    is_forecast: bool,
+    get_tile: F,
+    product: crate::config::RadarProduct,
+) -> SampledFrame
+where
+    F: Fn(u8, u32, u32) -> Option<&'a Tile>,
+{
+    use crate::config::RadarProduct;
     let z = view.tile_zoom();
     let (cx, cy) = world_px(view.center_lat, view.center_lon, z);
     let kpp = km_per_px(view.center_lat, z);
     let cell_km = view.cell_km();
     let mut segs = vec![None; rows * 2 * cols];
     let mut levels = vec![0u8; rows * 2 * cols];
+    let mut kinds = vec![0u8; rows * 2 * cols];
     let mut coarse = vec![0f32; COARSE_W * COARSE_H];
 
     for row in 0..rows {
@@ -358,10 +475,17 @@ where
                     let lx = px.rem_euclid(TILE_SIZE as i64) as u32;
                     let ly = py.rem_euclid(TILE_SIZE as i64) as u32;
                     let rgba = tile.pixel(lx, ly);
-                    if rgba[3] >= 20 {
+                    let lvl = classify_rgba(rgba);
+                    let kind = kind_from_rgba(rgba);
+                    let keep = match product {
+                        RadarProduct::Composite => true,
+                        RadarProduct::Rain => kind == KIND_RAIN,
+                        RadarProduct::Snow => kind == KIND_SNOW,
+                    };
+                    if rgba[3] >= 20 && lvl > 0 && keep {
                         segs[(row * 2 + seg) * cols + col] = Some(rgba);
-                        let lvl = classify_rgba(rgba);
                         levels[(row * 2 + seg) * cols + col] = lvl;
+                        kinds[(row * 2 + seg) * cols + col] = kind;
                         cell_max = cell_max.max(lvl);
                     }
                 }
@@ -381,6 +505,7 @@ where
         rows,
         segs,
         levels,
+        kinds,
         coarse,
         cell_km,
         km_per_px: kpp,
@@ -836,6 +961,7 @@ mod tests {
                 rows,
                 segs,
                 levels: Vec::new(),
+                kinds: Vec::new(),
                 coarse,
                 cell_km: view.cell_km(),
                 km_per_px: kpp,
@@ -862,4 +988,69 @@ mod tests {
         assert!(a.coverage_pct > 0.0);
     }
 
+
+    #[test]
+    fn echo_palette_separates_rain_and_snow_and_matches_dbz_classes() {
+        for lvl in 1..=5u8 {
+            let r = echo_color(lvl, KIND_RAIN);
+            let sn = echo_color(lvl, KIND_SNOW);
+            assert_ne!(r, sn, "level {lvl}: rain and snow colours must differ");
+            assert_ne!(r, [6, 10, 16]);
+            assert_ne!(sn, [6, 10, 16]);
+            // Weak echo stays bright (sum of channels well above background).
+            let sum = |c: [u8; 3]| c[0] as u32 + c[1] as u32 + c[2] as u32;
+            assert!(sum(r) > 300, "rain level {lvl} too dim");
+            assert!(sum(sn) > 300, "snow level {lvl} too dim");
+        }
+        assert_eq!(dbz_class(1), "<20");
+        assert_eq!(dbz_class(5), "50+");
+        assert_eq!(dbz_class(0), "0");
+        assert_eq!(echo_color(0, KIND_RAIN), [6, 10, 16]);
+    }
+
+    #[test]
+    fn kind_heuristic_recognises_snow_blue_and_white_families() {
+        assert_eq!(kind_from_rgba([0, 150, 255, 255]), KIND_SNOW);
+        assert_eq!(kind_from_rgba([220, 240, 255, 255]), KIND_SNOW);
+        assert_eq!(kind_from_rgba([255, 255, 255, 255]), KIND_SNOW);
+        assert_eq!(kind_from_rgba([0, 210, 90, 255]), KIND_RAIN);
+        assert_eq!(kind_from_rgba([255, 220, 40, 255]), KIND_RAIN);
+        assert_eq!(kind_from_rgba([255, 60, 60, 255]), KIND_RAIN);
+        assert_eq!(kind_from_rgba([0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn cell_kind_uses_the_stronger_half_when_kinds_are_known() {
+        let view = RadarView::new(49.8951, -97.1384, 2);
+        let frame_half = |top_level: u8, top_kind: u8, bot_level: u8, bot_kind: u8| -> SampledFrame {
+            let mut segs = vec![None; 4 * 2 * 2];
+            let mut levels = vec![0u8; 4 * 2 * 2];
+            let mut kinds = vec![0u8; 4 * 2 * 2];
+            let set = |segs: &mut Vec<Option<[u8; 4]>>, levels: &mut Vec<u8>, kinds: &mut Vec<u8>, idx: usize, lvl: u8, k: u8| {
+                if lvl > 0 {
+                    segs[idx] = Some([255, 255, 255, 255]);
+                    levels[idx] = lvl;
+                    kinds[idx] = k;
+                }
+            };
+            set(&mut segs, &mut levels, &mut kinds, 0, top_level, top_kind);
+            set(&mut segs, &mut levels, &mut kinds, 4, bot_level, bot_kind);
+            SampledFrame {
+                time: 0, is_forecast: false, cols: 4, rows: 2, segs, levels, kinds,
+                coarse: vec![0.0; COARSE_W * COARSE_H], cell_km: view.cell_km(),
+                km_per_px: 1.0, tile_z: 2, view,
+            }
+        };
+        // top = stronger snow, bottom = weaker rain -> snow
+        let f = frame_half(4, KIND_SNOW, 2, KIND_RAIN);
+        assert_eq!(f.cell_level(0, 0), 4);
+        assert_eq!(f.cell_kind(0, 0), KIND_SNOW);
+        // bottom = stronger rain -> rain
+        let f = frame_half(1, KIND_SNOW, 3, KIND_RAIN);
+        assert_eq!(f.cell_kind(0, 0), KIND_RAIN);
+        // no echo -> 0
+        let f = frame_half(0, 0, 0, 0);
+        assert_eq!(f.cell_level(0, 0), 0);
+        assert_eq!(f.cell_kind(0, 0), 0);
+    }
 }

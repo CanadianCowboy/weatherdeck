@@ -159,6 +159,7 @@ async fn run(args: Args) -> Result<(), String> {
                         latitude: g.latitude,
                         longitude: g.longitude,
                         timezone: g.timezone,
+                        home: false,
                     };
                     let label = new_loc.label();
                     let (idx, added) = find_or_add_location(&mut cfg, new_loc);
@@ -397,9 +398,9 @@ async fn rainviewer_frames(
     let mut sampled = Vec::with_capacity(frames.len());
     for f in &frames {
         let path = f.path.clone();
-        let sf = radar::sample_frame(&req.view, GRID_COLS, GRID_ROWS, f.time, f.is_forecast, |z, x, y| {
+        let sf = radar::sample_frame_product(&req.view, GRID_COLS, GRID_ROWS, f.time, f.is_forecast, |z, x, y| {
             tiles.get(&(path.clone(), z, x, y))
-        });
+        }, req.product);
         sampled.push(sf);
     }
     Ok(sampled)
@@ -445,7 +446,7 @@ async fn build_radar(
     // Official tier first: ECCC GeoMet radar mosaic (rain + snow), when it covers the view.
     let mut official_err: Option<String> = None;
     if req.official_first && radar_eccc::covers(req.view.center_lat, req.view.center_lon) {
-        match radar_eccc::fetch_radar_frames(client, &req.view, GRID_COLS, GRID_ROWS, now).await {
+        match radar_eccc::fetch_radar_frames(client, &req.view, GRID_COLS, GRID_ROWS, now, req.product).await {
             Ok(frames) if !frames.is_empty() => {
                 let official_pct = radar::frame_coverage_pct(frames.last().expect("non-empty"));
                 // Third-party coverage for the cross-check; failure just means no radar cross-check.
@@ -611,6 +612,7 @@ fn drain_actions(
                 let req = RadarRequest {
                     loc: app.active_location().clone(),
                     view: app.radar.view,
+                    product: app.config.radar_product,
                     official_first: app.config.official_first,
                 };
                 let _ = radar_tx.send(Some(req));
@@ -713,6 +715,7 @@ async fn run_print(app: &mut App, client: &reqwest::Client, cache: &Cache, note:
     let req = RadarRequest {
         loc: loc.clone(),
         view: app.radar.view,
+        product: app.config.radar_product,
         official_first: app.config.official_first,
     };
     match build_radar(client, cache, &req, &mut tiles, &mut index).await {

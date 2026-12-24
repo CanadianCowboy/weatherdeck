@@ -124,20 +124,29 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
 }
 
-fn px_color(px: [u8; 4]) -> Color {
-    Color::Rgb(px[0], px[1], px[2])
+/// Empty half of an echo cell: near-black so the echo pops.
+const EMPTY_HALF: Color = Color::Rgb(6, 10, 16);
+
+/// Display colour of an echo half-block (matches the legend swatches).
+fn echo_color_c(level: u8, kind: u8) -> Color {
+    let c = radar::echo_color(level, kind);
+    Color::Rgb(c[0], c[1], c[2])
 }
 
-fn level_color(level: u8) -> Color {
-    match level {
-        1 => Color::Rgb(90, 180, 255),
-        2 => Color::Rgb(0, 220, 120),
-        3 => Color::Rgb(255, 230, 60),
-        4 => Color::Rgb(255, 140, 40),
-        5 => Color::Rgb(255, 60, 60),
-        _ => Color::Rgb(70, 70, 70),
+/// Dim map underlay colours: readable but well below echo brightness.
+fn map_style_c(kind: crate::mapdata::MapKind, pal: &Palette) -> Style {
+    use crate::mapdata::MapKind;
+    match kind {
+        MapKind::Water => Style::default().fg(Color::Rgb(72, 132, 170)).bg(Color::Rgb(2, 22, 38)),
+        MapKind::Coast => Style::default().fg(Color::Rgb(72, 152, 192)).bg(pal.black),
+        MapKind::Admin1 => Style::default().fg(Color::Rgb(96, 84, 58)).bg(pal.black),
+        MapKind::Border => Style::default().fg(Color::Rgb(158, 124, 70)).bg(pal.black),
+        MapKind::City => Style::default().fg(Color::Rgb(190, 155, 90)).bg(pal.black),
     }
 }
+
+const CITY_MARK_COLOR: Color = Color::Rgb(208, 172, 102);
+const CITY_LABEL_COLOR: Color = Color::Rgb(150, 125, 80);
 
 fn nice_ring_km(span_km: f64) -> f64 {
     let raw = span_km / 4.0;
@@ -194,6 +203,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     draw_header(f, app, chunks[0], &pal, &mut hits);
     draw_banner(f, app, chunks[1], &pal, &mut hits);
+    if app.tab == Tab::Radar {
+        app.ensure_map_layer();
+    }
     match app.tab {
         Tab::Dashboard => draw_dashboard(f, app, chunks[2], &pal, &mut hits),
         Tab::Radar => geom = draw_radar(f, app, chunks[2], &pal, &mut hits),
@@ -854,50 +866,60 @@ fn draw_radar_scope(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &
         }
     }
 
-    let Some(fr) = frame else {
-        let msg = match &app.radar.error {
-            Some(e) => format!("RADAR UNAVAILABLE\n{}\nRight-click for menu · R refresh", truncate_chars(e, 120)),
-            None => format!("ACQUIRING RADAR {}…", spinner(app)),
-        };
-        let para = Paragraph::new(Line::from(Span::styled(msg, pal.bright_s())))
-            .style(pal.base())
-            .wrap(Wrap { trim: true })
-            .alignment(Alignment::Center);
-        f.render_widget(para, inner);
-        return Some(geom);
-    };
-
     let loc = app.active_location();
-    let loc_cell = radar::location_cell(&fr.view, cols, rows, loc.latitude, loc.longitude);
-    let pin_cell = app.radar_pin.and_then(|(lat, lon)| radar::location_cell(&fr.view, cols, rows, lat, lon));
+    let (cols, rows) = frame.map(|fr| (fr.cols, fr.rows)).unwrap_or((GRID_COLS, GRID_ROWS));
+    let view = frame.map(|fr| fr.view).unwrap_or(app.radar.view);
+    let loc_cell = radar::location_cell(&view, cols, rows, loc.latitude, loc.longitude);
+    let pin_cell = app.radar_pin.and_then(|(lat, lon)| radar::location_cell(&view, cols, rows, lat, lon));
     let hover_cell = match app.hover {
         Some(HitTarget::RadarCell { col, row }) => Some((col, row)),
         _ => None,
     };
-    let span_km = fr.view.width_km(cols);
+    let span_km = view.width_km(cols);
     let ring_km = nice_ring_km(span_km);
-    let cell_km = fr.view.cell_km();
+    let cell_km = view.cell_km();
     let sweep = app.sweep_deg as f64;
+    let map = app.map_cache.as_ref().map(|c| &c.render);
     let buf = f.buffer_mut();
     for r in 0..vh {
         for c in 0..vw {
             let col = col0 + c;
             let row = row0 + r;
             let (sx, sy) = (x0 + c as u16, y0 + r as u16);
-            let top = fr.segs.get((row * 2) * cols + col).copied().flatten();
-            let bottom = fr.segs.get((row * 2 + 1) * cols + col).copied().flatten();
             let Some(cell) = buf.cell_mut(Position::new(sx, sy)) else { continue };
-            let is_echo = top.is_some() || bottom.is_some();
-            if is_echo {
+            // Echo sits on top of the map underlay. Without frames (loading or
+            // error) the scope still draws the map, grid and markers.
+            let mut echo = None;
+            if let Some(fr) = frame {
+                let top_idx = (row * 2) * cols + col;
+                let bot_idx = (row * 2 + 1) * cols + col;
+                let top_lvl = fr.half_level(top_idx);
+                let bot_lvl = fr.half_level(bot_idx);
+                if top_lvl > 0 || bot_lvl > 0 {
+                    echo = Some((top_lvl, bot_lvl, top_idx, bot_idx));
+                }
+            }
+            if let Some((top_lvl, bot_lvl, top_idx, bot_idx)) = echo {
+                let fr = frame.expect("echo implies a frame");
                 cell.set_symbol("▀");
-                cell.set_fg(top.map(px_color).unwrap_or(Color::Rgb(8, 8, 8)));
-                cell.set_bg(bottom.map(px_color).unwrap_or(Color::Rgb(8, 8, 8)));
-            } else {
-                let (east, north) = fr.cell_pos(col, row);
-                let dist = (east * east + north * north).sqrt();
-                let bearing = (east.atan2(north).to_degrees() + 360.0) % 360.0;
-                let mut ch = ' ';
-                let mut style = pal.dim_s();
+                cell.set_fg(if top_lvl > 0 { echo_color_c(top_lvl, fr.half_kind(top_idx)) } else { EMPTY_HALF });
+                cell.set_bg(if bot_lvl > 0 { echo_color_c(bot_lvl, fr.half_kind(bot_idx)) } else { EMPTY_HALF });
+                continue;
+            }
+            let east = (col as f64 + 0.5 - cols as f64 / 2.0) * cell_km;
+            let north = (rows as f64 / 2.0 - (row as f64 + 0.5)) * cell_km;
+            let dist = (east * east + north * north).sqrt();
+            let bearing = (east.atan2(north).to_degrees() + 360.0) % 360.0;
+            let map_cell = map.and_then(|m| m.cell(cols, col, row));
+            let mut ch = ' ';
+            let mut style = Style::default().fg(pal.dim).bg(pal.black);
+            let mut on_map = false;
+            if let Some(mc) = map_cell {
+                ch = mc.glyph;
+                style = map_style_c(mc.kind, pal);
+                on_map = true;
+            }
+            if !on_map {
                 if col % 10 == 0 || row % 5 == 0 {
                     ch = '.';
                 }
@@ -905,7 +927,6 @@ fn draw_radar_scope(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &
                     let k = (dist / ring_km).round();
                     if k >= 1.0 && (dist - k * ring_km).abs() <= cell_km * 0.55 {
                         ch = '·';
-                        style = pal.dim_s();
                     }
                 }
                 if east.abs() <= cell_km * 0.5 && north.abs() <= cell_km * 0.5 {
@@ -913,44 +934,82 @@ fn draw_radar_scope(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &
                     style = pal.accent_s();
                 } else if north.abs() <= cell_km * 0.35 {
                     ch = '-';
-                    style = pal.dim_s();
                 } else if east.abs() <= cell_km * 0.5 {
                     ch = '|';
-                    style = pal.dim_s();
                 }
-                if app.config.sweep {
-                    let delta = (sweep - bearing).rem_euclid(360.0);
-                    if delta <= 3.0 {
-                        ch = sweep_char(sweep);
-                        style = pal.accent_s();
-                    } else if delta <= 16.0 && ch == ' ' {
-                        ch = '·';
-                        style = pal.dim_s();
-                    }
-                }
-                cell.set_symbol(&ch.to_string());
-                cell.set_style(style);
+            } else if east.abs() <= cell_km * 0.5 && north.abs() <= cell_km * 0.5 {
+                ch = '+';
+                style = pal.accent_s();
             }
-            // Markers stay visible even on top of echo cells.
-            if let Some((lc, lr)) = loc_cell {
-                if lc == col && lr == row {
-                    cell.set_symbol("◉");
-                    cell.set_style(pal.bright_s());
+            if app.config.sweep {
+                let delta = (sweep - bearing).rem_euclid(360.0);
+                if delta <= 3.0 {
+                    ch = sweep_char(sweep);
+                    style = pal.accent_s();
+                } else if delta <= 16.0 && ch == ' ' {
+                    ch = '·';
                 }
             }
-            if let Some((pc, pr)) = pin_cell {
-                if pc == col && pr == row {
-                    cell.set_symbol("◆");
-                    cell.set_style(pal.accent_s());
-                }
-            }
-            if let Some((hc, hr)) = hover_cell {
-                if hc == col && hr == row {
-                    cell.set_symbol("┼");
-                    cell.set_style(pal.accent_s());
+            cell.set_symbol(&ch.to_string());
+            cell.set_style(style);
+        }
+    }
+    // City markers and labels sit on top of echo and map.
+    if let Some(m) = map {
+        for &(cc, rr, _tier) in &m.city_marks {
+            if cc >= col0 && cc < col0 + vw && rr >= row0 && rr < row0 + vh {
+                if let Some(cell) = buf.cell_mut(Position::new(x0 + (cc - col0) as u16, y0 + (rr - row0) as u16)) {
+                    cell.set_symbol("•");
+                    cell.set_style(Style::default().fg(CITY_MARK_COLOR).bg(pal.black));
                 }
             }
         }
+        for label in &m.labels {
+            if label.row < row0 || label.row >= row0 + vh {
+                continue;
+            }
+            for (k, ch) in label.text.chars().enumerate() {
+                let cc = label.col + k;
+                if cc < col0 || cc >= col0 + vw {
+                    continue;
+                }
+                if let Some(cell) = buf.cell_mut(Position::new(x0 + (cc - col0) as u16, y0 + (label.row - row0) as u16)) {
+                    cell.set_symbol(&ch.to_string());
+                    cell.set_style(Style::default().fg(CITY_LABEL_COLOR).bg(pal.black));
+                }
+            }
+        }
+    }
+    // Station, pin and hover markers sit on top of everything.
+    let mut marker = |col: usize, row: usize, glyph: &str, style: Style| {
+        if col >= col0 && col < col0 + vw && row >= row0 && row < row0 + vh {
+            if let Some(cell) = buf.cell_mut(Position::new(x0 + (col - col0) as u16, y0 + (row - row0) as u16)) {
+                cell.set_symbol(glyph);
+                cell.set_style(style);
+            }
+        }
+    };
+    if let Some((lc, lr)) = loc_cell {
+        marker(lc, lr, "◉", pal.bright_s());
+    }
+    if let Some((pc, pr)) = pin_cell {
+        marker(pc, pr, "◆", pal.accent_s());
+    }
+    if let Some((hc, hr)) = hover_cell {
+        marker(hc, hr, "┼", pal.accent_s());
+    }
+    if frame.is_none() && vh >= 1 {
+        let msg = match &app.radar.error {
+            Some(e) => format!("RADAR UNAVAILABLE — {} · R refresh · right-click menu", truncate_chars(e, 90)),
+            None => format!("ACQUIRING RADAR {}…", spinner(app)),
+        };
+        let line = Rect::new(x0, y0 + vh as u16 - 1, vw as u16, 1);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(msg, pal.bright_s())))
+                .style(pal.base())
+                .alignment(Alignment::Center),
+            line,
+        );
     }
     Some(geom)
 }
@@ -974,12 +1033,19 @@ fn draw_radar_info(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &m
     let loc = app.active_location();
     let view = app.radar.view;
     let src = app.radar.source.map(|s| s.label()).unwrap_or_else(|| "not loaded".into());
+    let frame = app.current_frame();
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(vec![
         txt("SOURCE ", pal.dim_s()),
         txt(src, pal.bright_s()),
     ]));
-    let frame = app.current_frame();
+    lines.push(Line::from(vec![
+        txt("LAYER  ", pal.dim_s()),
+        txt(app.config.radar_product.label(), pal.accent_s()),
+        txt(" · MAP ", pal.dim_s()),
+        txt(app.config.map.label(), pal.accent_s()),
+        txt(" · Natural Earth", pal.dim_s()),
+    ]));
     if let Some(fr) = frame {
         let idx = app.radar.index.min(app.radar.frames.len().saturating_sub(1)) + 1;
         lines.push(Line::from(vec![
@@ -997,6 +1063,8 @@ fn draw_radar_info(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &m
         ]));
     }
     let span = view.width_km(GRID_COLS);
+    let ring_km = nice_ring_km(span);
+    let cell_km = view.cell_km();
     lines.push(Line::from(vec![
         txt("VIEW   ", pal.dim_s()),
         txt(
@@ -1005,11 +1073,34 @@ fn draw_radar_info(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &m
                 tactical::fmt_latlon(view.center_lat, view.center_lon),
                 span,
                 view.zoom,
-                view.cell_km()
+                cell_km
             ),
             pal.base(),
         ),
     ]));
+    lines.push(Line::from(vec![
+        txt("SCALE  ", pal.dim_s()),
+        txt(
+            format!("1 cell = {:.2} km · ring {:.0} km · view {:.0} km", cell_km, ring_km, span),
+            pal.base(),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        txt("LEGEND ", pal.dim_s()),
+        txt("dBZ-like classes, rain vs snow", pal.dim_s()),
+    ]));
+    let mut rain_leg: Vec<Span<'static>> = vec![txt("RAIN   ", pal.dim_s())];
+    let mut snow_leg: Vec<Span<'static>> = vec![txt("SNOW   ", pal.dim_s())];
+    for lvl in 1..=5u8 {
+        let st_r = Style::default().fg(echo_color_c(lvl, radar::KIND_RAIN)).bg(pal.black);
+        rain_leg.push(txt("█", st_r));
+        rain_leg.push(txt(format!("{} ", radar::dbz_class(lvl)), pal.dim_s()));
+        let st_s = Style::default().fg(echo_color_c(lvl, radar::KIND_SNOW)).bg(pal.black);
+        snow_leg.push(txt("█", st_s));
+        snow_leg.push(txt(format!("{} ", radar::dbz_class(lvl)), pal.dim_s()));
+    }
+    lines.push(Line::from(rain_leg));
+    lines.push(Line::from(snow_leg));
     if let Some(an) = &app.radar.analysis {
         lines.push(Line::from(vec![
             txt("ECHO   ", pal.dim_s()),
@@ -1052,7 +1143,6 @@ fn draw_radar_info(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &m
             txt("no radar coverage comparison yet", pal.dim_s()),
         ]));
     }
-    // Pinned point and hover cursor readouts.
     match app.radar_pin {
         Some((lat, lon)) => {
             let (cols, rows) = frame.map(|fr| (fr.cols, fr.rows)).unwrap_or((GRID_COLS, GRID_ROWS));
@@ -1060,7 +1150,15 @@ fn draw_radar_info(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &m
             let level_txt = match radar::location_cell(&view, cols, rows, lat, lon) {
                 Some((c, r)) => {
                     let lvl = frame.map(|fr| fr.cell_level(c, r)).unwrap_or(0);
-                    format!("lvl {lvl} {}", level_label(lvl))
+                    let kind = frame.map(|fr| fr.cell_kind(c, r)).unwrap_or(0);
+                    let kind_txt = if lvl == 0 {
+                        String::new()
+                    } else if kind == radar::KIND_SNOW {
+                        " snow".to_string()
+                    } else {
+                        " rain".to_string()
+                    };
+                    format!("lvl {lvl} {}{}", level_label(lvl), kind_txt)
                 }
                 None => "outside view".into(),
             };
@@ -1081,20 +1179,16 @@ fn draw_radar_info(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &m
             let r = row.min(fr.rows.saturating_sub(1));
             let (lat, lon) = radar::cell_latlon(&view, fr.cols, fr.rows, c, r);
             let lvl = fr.cell_level(c, r);
+            let kind = if lvl == 0 { String::new() } else if fr.cell_kind(c, r) == radar::KIND_SNOW { " snow".into() } else { " rain".into() };
             lines.push(Line::from(vec![
                 txt("CURSOR ", pal.dim_s()),
-                txt(format!("{} · lvl {lvl} {}", tactical::fmt_latlon(lat, lon), level_label(lvl)), pal.accent_s()),
+                txt(
+                    format!("{} · lvl {lvl} {}{kind}", tactical::fmt_latlon(lat, lon), level_label(lvl)),
+                    pal.accent_s(),
+                ),
             ]));
         }
     }
-    // Legend swatches.
-    let mut legend: Vec<Span<'static>> = vec![txt("LEGEND ", pal.dim_s())];
-    for lvl in 1..=5u8 {
-        let st = Style::default().fg(level_color(lvl)).bg(pal.black);
-        legend.push(txt("█", st));
-        legend.push(txt(format!("{}{} ", lvl, level_label(lvl)), pal.dim_s()));
-    }
-    lines.push(Line::from(legend));
     let para = Paragraph::new(Text::from(lines)).style(pal.base()).wrap(Wrap { trim: false });
     f.render_widget(para, inner);
 }
@@ -1720,6 +1814,7 @@ mod tests {
             rows,
             segs,
             levels,
+            kinds: vec![0u8; cols * rows * 2],
             coarse: vec![0.0; radar::COARSE_W * radar::COARSE_H],
             cell_km: view.cell_km(),
             km_per_px: radar::km_per_px(view.center_lat, view.tile_zoom()),
@@ -1969,6 +2064,51 @@ mod tests {
         // Grid geometry matches the hit map: centre cell is clickable.
         let geom = app.radar_geom.expect("radar geometry recorded");
         assert_eq!(geom.grid_at(geom.x + geom.w / 2, geom.y + geom.h / 2), Some((geom.col0 + (geom.w as usize) / 2, geom.row0 + (geom.h as usize) / 2)));
+    }
+
+    #[test]
+    fn radar_scope_draws_map_legend_scale_and_snow_colours() {
+        let mut app = test_app(Tab::Radar, true);
+        let buf = render_buf(&mut app, 140, 42);
+        let text = joined(&buf_lines(&buf));
+        for needle in [
+            "LAYER  COMPOSITE",
+            "MAP FULL",
+            "Natural Earth",
+            "SCALE",
+            "1 cell = 2.50 km",
+            "ring 60 km",
+            "LEGEND",
+            "RAIN   █",
+            "SNOW   █",
+            "<20",
+            "20-30",
+            "50+",
+            "Winnipeg",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+        // Map underlay: city marker in the dim city colour.
+        let city = Color::Rgb(208, 172, 102);
+        assert!(buf.content.iter().any(|c| c.symbol() == "•" && c.fg == city), "city marker missing with map style Full");
+        // Rain level 2 echo uses the bright legend colour (echo above the map).
+        let rain2 = Color::Rgb(0, 220, 110);
+        assert!(buf.content.iter().any(|c| c.symbol() == "▀" && c.fg == rain2), "rain level 2 echo should use the legend colour");
+        // Snow cells use the snow ramp, distinct from rain.
+        for i in 0..app.radar.frames[0].kinds.len() {
+            if app.radar.frames[0].levels[i] > 0 {
+                app.radar.frames[0].kinds[i] = radar::KIND_SNOW;
+            }
+        }
+        let buf = render_buf(&mut app, 140, 42);
+        let snow2 = Color::Rgb(120, 222, 250);
+        assert!(buf.content.iter().any(|c| c.symbol() == "▀" && c.fg == snow2), "snow echo should use the snow colour ramp");
+        assert!(!buf.content.iter().any(|c| c.symbol() == "▀" && c.fg == rain2), "snow frame must not use rain colours");
+        // Map Off: no city markers, echo still drawn.
+        app.config.map = crate::config::MapSetting::Off;
+        let buf = render_buf(&mut app, 140, 42);
+        assert!(!buf.content.iter().any(|c| c.symbol() == "•" && c.fg == city), "map Off must not draw city markers");
+        assert!(buf.content.iter().any(|c| c.symbol() == "▀" && c.fg == snow2), "echo must still draw with map Off");
     }
 
     #[test]
@@ -2258,6 +2398,7 @@ mod tests {
             latitude: 46.8772,
             longitude: -96.7898,
             timezone: "America/Chicago".into(),
+            home: false,
         });
         // Click the location name in the header to open the picker.
         let _ = render(&mut app, 140, 42);

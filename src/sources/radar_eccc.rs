@@ -9,8 +9,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::api::rainviewer::{decode_png, Tile};
+use crate::config::RadarProduct;
 use crate::radar::{
-    self, classify_geomet_rgb, RadarView, SampledFrame, COARSE_H, COARSE_W,
+    self, classify_geomet_rgb, RadarView, SampledFrame, COARSE_H, COARSE_W, KIND_RAIN, KIND_SNOW,
 };
 
 pub const GEOMET_WMS: &str = "https://geo.weather.gc.ca/geomet";
@@ -167,29 +168,67 @@ pub async fn fetch_layer(
     Ok(WmsImage::from_tile(tile, lat_min, lat_max, lon_min, lon_max))
 }
 
-/// Fetch one frame: rain layer and snow layer in parallel, snow over rain.
-pub async fn fetch_frame(
+/// The rain and/or snow WMS layers of one frame (per the selected product).
+#[derive(Debug, Clone, Default)]
+pub struct RadarLayers {
+    pub rain: Option<WmsImage>,
+    pub snow: Option<WmsImage>,
+}
+
+/// Fetch one frame's layers in parallel. `RainProduct::Rain` requests only the
+/// rain layer, `Snow` only the snow layer, `Composite` both.
+pub async fn fetch_frame_layers(
     client: &reqwest::Client,
     view: &RadarView,
     cols: usize,
     rows: usize,
     time_unix: i64,
-) -> Result<WmsImage, String> {
+    product: RadarProduct,
+) -> Result<RadarLayers, String> {
     let bbox = view_bbox_deg(view, cols, rows);
     let (w, h) = image_dims(view, bbox);
+    let want_rain = product != RadarProduct::Snow;
+    let want_snow = product != RadarProduct::Rain;
     let (rain, snow) = tokio::join!(
-        fetch_layer(client, LAYER_RAIN, time_unix, bbox, w, h),
-        fetch_layer(client, LAYER_SNOW, time_unix, bbox, w, h)
+        async {
+            if want_rain {
+                Some(fetch_layer(client, LAYER_RAIN, time_unix, bbox, w, h).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want_snow {
+                Some(fetch_layer(client, LAYER_SNOW, time_unix, bbox, w, h).await)
+            } else {
+                None
+            }
+        }
     );
-    match (rain, snow) {
-        (Ok(r), Ok(s)) => WmsImage::composite(Some(r), Some(s)).ok_or_else(|| "GeoMet radar: empty composite".to_string()),
-        (Ok(r), Err(_)) => Ok(r),
-        (Err(_), Ok(s)) => Ok(s),
-        (Err(er), Err(es)) => Err(format!("{er} | {es}")),
+    let mut errs = Vec::new();
+    let rain = match rain {
+        Some(Ok(r)) => Some(r),
+        Some(Err(e)) => {
+            errs.push(e);
+            None
+        }
+        None => None,
+    };
+    let snow = match snow {
+        Some(Ok(s)) => Some(s),
+        Some(Err(e)) => {
+            errs.push(e);
+            None
+        }
+        None => None,
+    };
+    if rain.is_none() && snow.is_none() {
+        return Err(if errs.is_empty() { "GeoMet radar: no layers returned".to_string() } else { errs.join(" | ") });
     }
+    Ok(RadarLayers { rain, snow })
 }
 
-/// Sample a WMS image (or none) onto the character grid.
+/// Backwards-compatible wrapper: one WMS image treated as the rain layer.
 pub fn sample_wms_frame(
     view: &RadarView,
     cols: usize,
@@ -198,13 +237,31 @@ pub fn sample_wms_frame(
     is_forecast: bool,
     image: Option<&WmsImage>,
 ) -> SampledFrame {
+    sample_wms_layers(view, cols, rows, time, is_forecast, image, None, RadarProduct::Composite)
+}
+
+/// Sample rain and snow WMS images onto the character grid. Snow wins where
+/// both layers have echo (matching the composite). `product` filters layers.
+pub fn sample_wms_layers(
+    view: &RadarView,
+    cols: usize,
+    rows: usize,
+    time: i64,
+    is_forecast: bool,
+    rain: Option<&WmsImage>,
+    snow: Option<&WmsImage>,
+    product: RadarProduct,
+) -> SampledFrame {
     let z = 6u8;
     let kpp = radar::km_per_px(view.center_lat, z);
     let (cx, cy) = radar::world_px(view.center_lat, view.center_lon, z);
     let cell_km = view.cell_km();
     let mut segs = vec![None; rows * 2 * cols];
     let mut levels = vec![0u8; rows * 2 * cols];
+    let mut kinds = vec![0u8; rows * 2 * cols];
     let mut coarse = vec![0f32; COARSE_W * COARSE_H];
+    let use_rain = product != RadarProduct::Snow;
+    let use_snow = product != RadarProduct::Rain;
     for row in 0..rows {
         for col in 0..cols {
             let east = (col as f64 + 0.5 - cols as f64 / 2.0) * cell_km;
@@ -213,11 +270,21 @@ pub fn sample_wms_frame(
                 let north = (rows as f64 / 2.0 - (row as f64 + (seg as f64 + 0.5) / 2.0)) * cell_km;
                 let (lat, lon) = radar::px_to_lat_lon(cx + east / kpp, cy - north / kpp, z);
                 let idx = (row * 2 + seg) * cols + col;
-                if let Some(px) = image.and_then(|im| im.sample(lat, lon)) {
-                    segs[idx] = Some(px);
+                let snow_px = if use_snow { snow.and_then(|im| im.sample(lat, lon)) } else { None };
+                let rain_px = if use_rain { rain.and_then(|im| im.sample(lat, lon)) } else { None };
+                let chosen = match (snow_px, rain_px) {
+                    (Some(sp), _) => Some((sp, KIND_SNOW)),
+                    (None, Some(rp)) => Some((rp, KIND_RAIN)),
+                    _ => None,
+                };
+                if let Some((px, kind)) = chosen {
                     let lvl = classify_geomet_rgb(px);
-                    levels[idx] = lvl;
-                    cell_max = cell_max.max(lvl);
+                    if lvl > 0 {
+                        segs[idx] = Some(px);
+                        levels[idx] = lvl;
+                        kinds[idx] = kind;
+                        cell_max = cell_max.max(lvl);
+                    }
                 }
             }
             if cell_max > 0 {
@@ -234,6 +301,7 @@ pub fn sample_wms_frame(
         rows,
         segs,
         levels,
+        kinds,
         coarse,
         cell_km,
         km_per_px: kpp,
@@ -251,17 +319,36 @@ pub async fn fetch_radar_frames(
     cols: usize,
     rows: usize,
     now: i64,
+    product: RadarProduct,
 ) -> Result<Vec<SampledFrame>, String> {
     let candidates = frame_times(now);
     let mut frames: Vec<SampledFrame> = Vec::new();
     let mut last_err = String::from("no radar frames");
     for t in candidates {
-        match fetch_frame(client, view, cols, rows, t).await {
-            Ok(img) => frames.push(sample_wms_frame(view, cols, rows, t, false, Some(&img))),
+        match fetch_frame_layers(client, view, cols, rows, t, product).await {
+            Ok(layers) => frames.push(sample_wms_layers(
+                view,
+                cols,
+                rows,
+                t,
+                false,
+                layers.rain.as_ref(),
+                layers.snow.as_ref(),
+                product,
+            )),
             Err(e) => {
                 last_err = e;
-                if let Ok(img) = fetch_frame(client, view, cols, rows, t - PRODUCT_STEP_S).await {
-                    frames.push(sample_wms_frame(view, cols, rows, t - PRODUCT_STEP_S, false, Some(&img)));
+                if let Ok(layers) = fetch_frame_layers(client, view, cols, rows, t - PRODUCT_STEP_S, product).await {
+                    frames.push(sample_wms_layers(
+                        view,
+                        cols,
+                        rows,
+                        t - PRODUCT_STEP_S,
+                        false,
+                        layers.rain.as_ref(),
+                        layers.snow.as_ref(),
+                        product,
+                    ));
                 }
             }
         }
@@ -432,5 +519,43 @@ mod tests {
         let xml = "<?xml version='1.0' encoding=\"utf-8\"?><ogc:ServiceExceptionReport><ogc:ServiceException code=\"InvalidTime\">Time out of range</ogc:ServiceException></ogc:ServiceExceptionReport>";
         let s = xml_error_snippet(xml);
         assert!(s.contains("Time out of range"), "{s}");
+    }
+
+    #[test]
+    fn products_filter_rain_and_snow_layers() {
+        let view = winnipeg_view();
+        let bbox = view_bbox_deg(&view, GRID_COLS, GRID_ROWS);
+        let green = [0u8, 200, 100, 255];
+        let white = [220u8, 244, 255, 255];
+        let rain = WmsImage {
+            width: 48,
+            height: 26,
+            rgba: green.iter().copied().cycle().take(48 * 26 * 4).collect(),
+            lat_min: bbox.0, lat_max: bbox.1, lon_min: bbox.2, lon_max: bbox.3,
+        };
+        // Snow only in the west half of the image.
+        let mut snow_rgba = vec![0u8; 48 * 26 * 4];
+        for y in 0..26 {
+            for x in 0..24 {
+                let i = (y * 48 + x) * 4;
+                snow_rgba[i..i + 4].copy_from_slice(&white);
+            }
+        }
+        let snow = WmsImage {
+            width: 48, height: 26, rgba: snow_rgba,
+            lat_min: bbox.0, lat_max: bbox.1, lon_min: bbox.2, lon_max: bbox.3,
+        };
+        let composite = sample_wms_layers(&view, GRID_COLS, GRID_ROWS, 1000, false, Some(&rain), Some(&snow), RadarProduct::Composite);
+        assert_eq!(composite.cells_kind_count(KIND_SNOW) > 50, true, "composite should contain snow cells");
+        assert!(composite.cells_kind_count(KIND_RAIN) > 50, "composite should contain rain cells");
+        let rain_only = sample_wms_layers(&view, GRID_COLS, GRID_ROWS, 1000, false, Some(&rain), Some(&snow), RadarProduct::Rain);
+        assert_eq!(rain_only.cells_kind_count(KIND_SNOW), 0, "rain product must not show snow cells");
+        assert!(rain_only.cells_kind_count(KIND_RAIN) > 100);
+        let snow_only = sample_wms_layers(&view, GRID_COLS, GRID_ROWS, 1000, false, Some(&rain), Some(&snow), RadarProduct::Snow);
+        assert_eq!(snow_only.cells_kind_count(KIND_RAIN), 0, "snow product must not show rain cells");
+        assert!(snow_only.cells_kind_count(KIND_SNOW) > 50);
+        // Snow-only product without a snow layer is empty (not rain).
+        let none = sample_wms_layers(&view, GRID_COLS, GRID_ROWS, 1000, false, Some(&rain), None, RadarProduct::Snow);
+        assert_eq!(none.cells_kind_count(KIND_RAIN) + none.cells_kind_count(KIND_SNOW), 0);
     }
 }

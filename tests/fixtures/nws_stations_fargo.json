@@ -1,0 +1,1718 @@
+{
+    "@context": [
+        "https://geojson.org/geojson-ld/geojson-context.jsonld",
+        {
+            "@version": "1.1",
+            "wx": "https://api.weather.gov/ontology#",
+            "s": "https://schema.org/",
+            "geo": "http://www.opengis.net/ont/geosparql#",
+            "unit": "http://codes.wmo.int/common/unit/",
+            "@vocab": "https://api.weather.gov/ontology#",
+            "geometry": {
+                "@id": "s:GeoCoordinates",
+                "@type": "geo:wktLiteral"
+            },
+            "city": "s:addressLocality",
+            "state": "s:addressRegion",
+            "distance": {
+                "@id": "s:Distance",
+                "@type": "s:QuantitativeValue"
+            },
+            "bearing": {
+                "@type": "s:QuantitativeValue"
+            },
+            "value": {
+                "@id": "s:value"
+            },
+            "unitCode": {
+                "@id": "s:unitCode",
+                "@type": "@id"
+            },
+            "forecastOffice": {
+                "@type": "@id"
+            },
+            "forecastGridData": {
+                "@type": "@id"
+            },
+            "publicZone": {
+                "@type": "@id"
+            },
+            "county": {
+                "@type": "@id"
+            },
+            "observationStations": {
+                "@container": "@list",
+                "@type": "@id"
+            }
+        }
+    ],
+    "type": "FeatureCollection",
+    "features": [
+        {
+            "id": "https://api.weather.gov/stations/KFAR",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -96.81111,
+                    46.92528
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KFAR",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 274.0152
+                },
+                "stationIdentifier": "KFAR",
+                "name": "Fargo, Hector International Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS",
+                    "ASOS-HFM"
+                ],
+                "provider": "ASOS",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 4634.5200241058
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 338
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/NDZ039",
+                "county": "https://api.weather.gov/zones/county/NDC017",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/NDZ039"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KJKJ",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -96.65442,
+                    46.8404
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KJKJ",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 278.892
+                },
+                "stationIdentifier": "KJKJ",
+                "name": "Moorhead Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 11446.002128634
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 116
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ003",
+                "county": "https://api.weather.gov/zones/county/MNC027",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ003"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KDTL",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -95.88567,
+                    46.82854
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KDTL",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 423.9768
+                },
+                "stationIdentifier": "KDTL",
+                "name": "Detroit Lakes Airport-Wething Field",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 68993.8474933
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 95
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ027",
+                "county": "https://api.weather.gov/zones/county/MNC005",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ027"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KBWP",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -96.60722,
+                    46.24389
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KBWP",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 295.0464
+                },
+                "stationIdentifier": "KBWP",
+                "name": "Wahpeton, Harry Stern Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 72785.377584152
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 168
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/NDZ053",
+                "county": "https://api.weather.gov/zones/county/NDC077",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/NDZ053"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KFFM",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -96.15338,
+                    46.28655
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KFFM",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 359.0544
+                },
+                "stationIdentifier": "KFFM",
+                "name": "Fergus Falls Municipal Airport-Einar Mickel",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 82517.262756123
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 143
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ030",
+                "county": "https://api.weather.gov/zones/county/MNC111",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ030"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KCKN",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -96.6201,
+                    47.84042
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KCKN",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 270.9672
+                },
+                "stationIdentifier": "KCKN",
+                "name": "Crookston Municipal Field",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 106842.02690673
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 6
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ001",
+                "county": "https://api.weather.gov/zones/county/MNC119",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ001"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KFSE",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -95.77333,
+                    47.59278
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KFSE",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 388.9248
+                },
+                "stationIdentifier": "KFSE",
+                "name": "Fosston, Fosston Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 109769.48522065
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 43
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ015",
+                "county": "https://api.weather.gov/zones/county/MNC119",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ015"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KY63",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -95.99353,
+                    45.98837
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KY63",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 366.0648
+                },
+                "stationIdentifier": "KY63",
+                "name": "Elbow Lake Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 116994.72479122
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 148
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ040",
+                "county": "https://api.weather.gov/zones/county/MNC051",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ040"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KGFK",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -97.1825,
+                    47.94806
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KGFK",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 256.9464
+                },
+                "stationIdentifier": "KGFK",
+                "name": "Grand Forks, Grand Forks International Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS",
+                    "ASOS-HFM"
+                ],
+                "provider": "ASOS",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 121704.25291841
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 346
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/NDZ027",
+                "county": "https://api.weather.gov/zones/county/NDC035",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/NDZ027"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KETH",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -96.54607,
+                    45.78284
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KETH",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 308.1528
+                },
+                "stationIdentifier": "KETH",
+                "name": "Wheaton Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 124121.678802
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 171
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ039",
+                "county": "https://api.weather.gov/zones/county/MNC155",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ039"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KADC",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -95.21353,
+                    46.45022
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KADC",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 416.052
+                },
+                "stationIdentifier": "KADC",
+                "name": "Wadena Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR",
+                    "NonFedAWOS",
+                    "NonFedAWOS:TG"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 129634.42463109
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 111
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ031",
+                "county": "https://api.weather.gov/zones/county/MNC111",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ031"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KPKD",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -95.06681,
+                    46.89968
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KPKD",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 438.912
+                },
+                "stationIdentifier": "KPKD",
+                "name": "Park Rapids Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS-HFM",
+                    "ASOS"
+                ],
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 130876.01629969
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 88
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ024",
+                "county": "https://api.weather.gov/zones/county/MNC057",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ024"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/K8D3",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -96.99139,
+                    45.66889
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/K8D3",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 353.8728
+                },
+                "stationIdentifier": "K8D3",
+                "name": "Sisseton, Sisseton Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS",
+                    "NonFedAWOS",
+                    "NonFedAWOS:TG"
+                ],
+                "provider": "ASOS",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 136271.88067839
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 186
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/SDZ008",
+                "county": "https://api.weather.gov/zones/county/SDC109",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/SDZ008"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KTVF",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -96.18333,
+                    48.06667
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KTVF",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 339.852
+                },
+                "stationIdentifier": "KTVF",
+                "name": "Thief River Falls, Thief River Falls Regional Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR",
+                    "ASOS-HFM"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 138910.18674241
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 18
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ013",
+                "county": "https://api.weather.gov/zones/county/MNC113",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ013"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KJMS",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -98.67833,
+                    46.92972
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KJMS",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 456.8952
+                },
+                "stationIdentifier": "KJMS",
+                "name": "Jamestown, Jamestown Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS-HFM",
+                    "ASOS"
+                ],
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 143593.66970214
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 272
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/NDZ037",
+                "county": "https://api.weather.gov/zones/county/NDC093",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/NDZ037"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KAXN",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -95.39417,
+                    45.86861
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KAXN",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 434.0352
+                },
+                "stationIdentifier": "KAXN",
+                "name": "Alexandria, Chandler Field",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS",
+                    "ASOS-HFM"
+                ],
+                "provider": "ASOS",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 155749.72154322
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 136
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ041",
+                "county": "https://api.weather.gov/zones/county/MNC041",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ041"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KBJI",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -94.92783,
+                    47.50762
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KBJI",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 420.9288
+                },
+                "stationIdentifier": "KBJI",
+                "name": "Bemidji",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 156670.55818088
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 63
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ017",
+                "county": "https://api.weather.gov/zones/county/MNC007",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ017"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KMOX",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -95.96667,
+                    45.56667
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KMOX",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 346.8624
+                },
+                "stationIdentifier": "KMOX",
+                "name": "Morris, Morris Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 159802.61724554
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 156
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ047",
+                "county": "https://api.weather.gov/zones/county/MNC149",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ047"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KSAZ",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -94.80667,
+                    46.38083
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KSAZ",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 391.9728
+                },
+                "stationIdentifier": "KSAZ",
+                "name": "Staples, Staples Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 161461.6024961
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 109
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ032",
+                "county": "https://api.weather.gov/zones/county/MNC159",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ032"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KGHW",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -95.31876,
+                    45.64564
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KGHW",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 422.148
+                },
+                "stationIdentifier": "KGHW",
+                "name": "Glenwood Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 178345.71680873
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 140
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ048",
+                "county": "https://api.weather.gov/zones/county/MNC121",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ048"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KPWC",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -94.38485,
+                    46.72654
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KPWC",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 394.1064
+                },
+                "stationIdentifier": "KPWC",
+                "name": "Pine River Regional Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 183838.90276641
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 94
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ033",
+                "county": "https://api.weather.gov/zones/county/MNC021",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ033"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KXVG",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -94.20389,
+                    46.99028
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KXVG",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 406.908
+                },
+                "stationIdentifier": "KXVG",
+                "name": "Longville, Longville Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 196605.18058829
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 85
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ025",
+                "county": "https://api.weather.gov/zones/county/MNC021",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ025"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KABR",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -98.41306,
+                    45.44333
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KABR",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 395.9352
+                },
+                "stationIdentifier": "KABR",
+                "name": "Aberdeen, Aberdeen Regional Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS-HFM",
+                    "ASOS"
+                ],
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 203434.80450245
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 218
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/SDZ006",
+                "county": "https://api.weather.gov/zones/county/SDC013",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/SDZ006"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KHCO",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -96.93759,
+                    48.75245
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KHCO",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 249.0216
+                },
+                "stationIdentifier": "KHCO",
+                "name": "Hallock Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 207790.38875802
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 356
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ004",
+                "county": "https://api.weather.gov/zones/county/MNC069",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ004"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KBRD",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -94.12734,
+                    46.40205
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KBRD",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 371.856
+                },
+                "stationIdentifier": "KBRD",
+                "name": "Brainerd - Crow Wing County Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS-HFM",
+                    "ASOS"
+                ],
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 210198.66411747
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 103
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ034",
+                "county": "https://api.weather.gov/zones/county/MNC035",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ034"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KDVL",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -98.91667,
+                    48.11667
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KDVL",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 444.0936
+                },
+                "stationIdentifier": "KDVL",
+                "name": "Devils Lake, Devils Lake Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS-HFM",
+                    "OTHER-MTR"
+                ],
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 210360.40899973
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 311
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/NDZ015",
+                "county": "https://api.weather.gov/zones/county/NDC071",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/NDZ015"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KLXL",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -94.35,
+                    45.95
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KLXL",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 341.9856
+                },
+                "stationIdentifier": "KLXL",
+                "name": "Little Falls, Little Falls/Morrison County Airport-Lindbergh Field",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 213996.64432222
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 118
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ043",
+                "county": "https://api.weather.gov/zones/county/MNC097",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ043"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/K2C8",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -97.62964,
+                    48.78377
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/K2C8",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 270.9672
+                },
+                "stationIdentifier": "K2C8",
+                "name": "CAVALIER",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "NonFedAWOS",
+                    "NonFedAWOS:TG",
+                    "OTHER-MTR"
+                ],
+                "provider": "NonFedAWOS",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 220104.31346889
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 343
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/NDZ008",
+                "county": "https://api.weather.gov/zones/county/NDC067",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/NDZ008"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KVWU",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -94.512,
+                    48.15014
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KVWU",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 359.0544
+                },
+                "stationIdentifier": "KVWU",
+                "name": "Waskish Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 221313.88240247
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 49
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ009",
+                "county": "https://api.weather.gov/zones/county/MNC007",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ009"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KROX",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -95.7,
+                    48.85
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KROX",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 323.088
+                },
+                "stationIdentifier": "KROX",
+                "name": "Roseau, Roseau Municipal Airport/Rudy Billberg Field",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 232958.818558
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 20
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ005",
+                "county": "https://api.weather.gov/zones/county/MNC135",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ005"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KD55",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -98.3937,
+                    48.7531
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KD55",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 490.1184
+                },
+                "stationIdentifier": "KD55",
+                "name": "Langdon",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 239647.58177265
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 330
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/NDZ007",
+                "county": "https://api.weather.gov/zones/county/NDC019",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/NDZ007"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KAIT",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -93.67573,
+                    46.54899
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KAIT",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 365.1504
+                },
+                "stationIdentifier": "KAIT",
+                "name": "Aitkin Municipal Airport - Steve Kurtz Field",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "NonFedAWOS",
+                    "NonFedAWOS:TG",
+                    "OTHER-MTR"
+                ],
+                "provider": "NonFedAWOS",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 240276.51028209
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 97
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ036",
+                "county": "https://api.weather.gov/zones/county/MNC001",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ036"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KGPZ",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -93.51667,
+                    47.21667
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KGPZ",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 413.004
+                },
+                "stationIdentifier": "KGPZ",
+                "name": "Grand Rapids, Grand Rapids/Itasca County Airport-Gordon Newstrom Field",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS-HFM",
+                    "OTHER-MTR"
+                ],
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 250609.91804191
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 80
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ026",
+                "county": "https://api.weather.gov/zones/county/MNC061",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ026"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KRRT",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -95.34046,
+                    48.93183
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KRRT",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 326.136
+                },
+                "stationIdentifier": "KRRT",
+                "name": "Warroad International Memorial Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 251756.79402925
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 24
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ005",
+                "county": "https://api.weather.gov/zones/county/MNC135",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ005"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KFOZ",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -93.65326,
+                    47.78317
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KFOZ",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 410.8704
+                },
+                "stationIdentifier": "KFOZ",
+                "name": "Bigfork Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 256463.41262074
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 65
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ018",
+                "county": "https://api.weather.gov/zones/county/MNC061",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ018"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KSTC",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -94.05165,
+                    45.54415
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KSTC",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 310.896
+                },
+                "stationIdentifier": "KSTC",
+                "name": "St. Cloud Regional Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS",
+                    "ASOS-HFM"
+                ],
+                "provider": "ASOS",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 258118.89185004
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 124
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ051",
+                "county": "https://api.weather.gov/zones/county/MNC141",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ051"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KBDE",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -94.61215,
+                    48.72605
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KBDE",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 328.8792
+                },
+                "stationIdentifier": "KBDE",
+                "name": "Baudette International Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS-HFM",
+                    "ASOS"
+                ],
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 261274.89056357
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 37
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ006",
+                "county": "https://api.weather.gov/zones/county/MNC077",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ006"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KPNM",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -93.60801,
+                    45.56425
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KPNM",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 298.0944
+                },
+                "stationIdentifier": "KPNM",
+                "name": "Princeton",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 285445.37095927
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 119
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ044",
+                "county": "https://api.weather.gov/zones/county/MNC095",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ044"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KBIS",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -100.75722,
+                    46.7825
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KBIS",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 511.1496
+                },
+                "stationIdentifier": "KBIS",
+                "name": "Bismarck, Bismarck Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS-HFM",
+                    "ASOS"
+                ],
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 302042.29130686
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 269
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/NDZ035",
+                "county": "https://api.weather.gov/zones/county/NDC015",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/NDZ035"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KFGN",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -94.9,
+                    49.31667
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KFGN",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 328.8792
+                },
+                "stationIdentifier": "KFGN",
+                "name": "Flag Island",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "OTHER-MTR"
+                ],
+                "provider": "OTHER-MTR",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 304449.02061145
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 26
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ006",
+                "county": "https://api.weather.gov/zones/county/MNC077",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ006"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KINL",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -93.39556,
+                    48.55944
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KINL",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 352.9584
+                },
+                "stationIdentifier": "KINL",
+                "name": "Falls International Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS",
+                    "ASOS-HFM"
+                ],
+                "provider": "ASOS",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 314665.36702573
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 52
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MNZ010",
+                "county": "https://api.weather.gov/zones/county/MNC071",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MNZ010"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KMBG",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -100.40861,
+                    45.55
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KMBG",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 522.1224
+                },
+                "stationIdentifier": "KMBG",
+                "name": "Mobridge, Mobridge Municipal Airport",
+                "timeZone": "America/Chicago",
+                "dataProviders": [
+                    "ASOS",
+                    "ASOS-HFM"
+                ],
+                "provider": "ASOS",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 315599.75688245
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 243
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/SDZ009",
+                "county": "https://api.weather.gov/zones/county/SDC129",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/SDZ009"
+            }
+        }
+    ],
+    "observationStations": [
+        "https://api.weather.gov/stations/KFAR",
+        "https://api.weather.gov/stations/KJKJ",
+        "https://api.weather.gov/stations/KDTL",
+        "https://api.weather.gov/stations/KBWP",
+        "https://api.weather.gov/stations/KFFM",
+        "https://api.weather.gov/stations/KCKN",
+        "https://api.weather.gov/stations/KFSE",
+        "https://api.weather.gov/stations/KY63",
+        "https://api.weather.gov/stations/KGFK",
+        "https://api.weather.gov/stations/KETH",
+        "https://api.weather.gov/stations/KADC",
+        "https://api.weather.gov/stations/KPKD",
+        "https://api.weather.gov/stations/K8D3",
+        "https://api.weather.gov/stations/KTVF",
+        "https://api.weather.gov/stations/KJMS",
+        "https://api.weather.gov/stations/KAXN",
+        "https://api.weather.gov/stations/KBJI",
+        "https://api.weather.gov/stations/KMOX",
+        "https://api.weather.gov/stations/KSAZ",
+        "https://api.weather.gov/stations/KGHW",
+        "https://api.weather.gov/stations/KPWC",
+        "https://api.weather.gov/stations/KXVG",
+        "https://api.weather.gov/stations/KABR",
+        "https://api.weather.gov/stations/KHCO",
+        "https://api.weather.gov/stations/KBRD",
+        "https://api.weather.gov/stations/KDVL",
+        "https://api.weather.gov/stations/KLXL",
+        "https://api.weather.gov/stations/K2C8",
+        "https://api.weather.gov/stations/KVWU",
+        "https://api.weather.gov/stations/KROX",
+        "https://api.weather.gov/stations/KD55",
+        "https://api.weather.gov/stations/KAIT",
+        "https://api.weather.gov/stations/KGPZ",
+        "https://api.weather.gov/stations/KRRT",
+        "https://api.weather.gov/stations/KFOZ",
+        "https://api.weather.gov/stations/KSTC",
+        "https://api.weather.gov/stations/KBDE",
+        "https://api.weather.gov/stations/KPNM",
+        "https://api.weather.gov/stations/KBIS",
+        "https://api.weather.gov/stations/KFGN",
+        "https://api.weather.gov/stations/KINL",
+        "https://api.weather.gov/stations/KMBG"
+    ],
+    "pagination": {
+        "next": "https://api.weather.gov/stations?id%5B0%5D=K2C8&id%5B1%5D=K8D3&id%5B2%5D=KABR&id%5B3%5D=KADC&id%5B4%5D=KAIT&id%5B5%5D=KAXN&id%5B6%5D=KBDE&id%5B7%5D=KBIS&id%5B8%5D=KBJI&id%5B9%5D=KBRD&id%5B10%5D=KBWP&id%5B11%5D=KCKN&id%5B12%5D=KD55&id%5B13%5D=KDTL&id%5B14%5D=KDVL&id%5B15%5D=KETH&id%5B16%5D=KFAR&id%5B17%5D=KFFM&id%5B18%5D=KFGN&id%5B19%5D=KFOZ&id%5B20%5D=KFSE&id%5B21%5D=KGFK&id%5B22%5D=KGHW&id%5B23%5D=KGPZ&id%5B24%5D=KHCO&id%5B25%5D=KINL&id%5B26%5D=KJKJ&id%5B27%5D=KJMS&id%5B28%5D=KLXL&id%5B29%5D=KMBG&id%5B30%5D=KMOX&id%5B31%5D=KPKD&id%5B32%5D=KPNM&id%5B33%5D=KPWC&id%5B34%5D=KROX&id%5B35%5D=KRRT&id%5B36%5D=KSAZ&id%5B37%5D=KSTC&id%5B38%5D=KTVF&id%5B39%5D=KVWU&id%5B40%5D=KXVG&id%5B41%5D=KY63&cursor=eyJzIjo1MDB9"
+    }
+}

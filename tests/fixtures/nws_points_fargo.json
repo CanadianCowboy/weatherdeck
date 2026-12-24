@@ -1,0 +1,112 @@
+{
+    "@context": [
+        "https://geojson.org/geojson-ld/geojson-context.jsonld",
+        {
+            "@version": "1.1",
+            "wx": "https://api.weather.gov/ontology#",
+            "s": "https://schema.org/",
+            "geo": "http://www.opengis.net/ont/geosparql#",
+            "unit": "http://codes.wmo.int/common/unit/",
+            "@vocab": "https://api.weather.gov/ontology#",
+            "geometry": {
+                "@id": "s:GeoCoordinates",
+                "@type": "geo:wktLiteral"
+            },
+            "city": "s:addressLocality",
+            "state": "s:addressRegion",
+            "distance": {
+                "@id": "s:Distance",
+                "@type": "s:QuantitativeValue"
+            },
+            "bearing": {
+                "@type": "s:QuantitativeValue"
+            },
+            "value": {
+                "@id": "s:value"
+            },
+            "unitCode": {
+                "@id": "s:unitCode",
+                "@type": "@id"
+            },
+            "forecastOffice": {
+                "@type": "@id"
+            },
+            "forecastGridData": {
+                "@type": "@id"
+            },
+            "publicZone": {
+                "@type": "@id"
+            },
+            "county": {
+                "@type": "@id"
+            }
+        }
+    ],
+    "id": "https://api.weather.gov/points/46.8772,-96.7898",
+    "type": "Feature",
+    "geometry": {
+        "type": "Point",
+        "coordinates": [
+            -96.7898,
+            46.8772
+        ]
+    },
+    "properties": {
+        "@id": "https://api.weather.gov/points/46.8772,-96.7898",
+        "@type": "wx:Point",
+        "cwa": "FGF",
+        "type": "land",
+        "forecastOffice": "https://api.weather.gov/offices/FGF",
+        "gridId": "FGF",
+        "gridX": 100,
+        "gridY": 57,
+        "forecast": "https://api.weather.gov/gridpoints/FGF/100,57/forecast",
+        "forecastHourly": "https://api.weather.gov/gridpoints/FGF/100,57/forecast/hourly",
+        "forecastGridData": "https://api.weather.gov/gridpoints/FGF/100,57",
+        "observationStations": "https://api.weather.gov/gridpoints/FGF/100,57/stations",
+        "relativeLocation": {
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -96.8290733,
+                    46.8646903
+                ]
+            },
+            "properties": {
+                "city": "Fargo",
+                "state": "ND",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 0
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 0
+                }
+            }
+        },
+        "forecastZone": "https://api.weather.gov/zones/forecast/NDZ039",
+        "county": "https://api.weather.gov/zones/county/NDC017",
+        "fireWeatherZone": "https://api.weather.gov/zones/fire/NDZ039",
+        "timeZone": "America/Chicago",
+        "radarStation": "KMVX",
+        "astronomicalData": {
+            "sunrise": "2026-12-24T08:10:50-06:00",
+            "sunset": "2026-12-24T16:42:51-06:00",
+            "transit": "2026-12-24T12:26:50-06:00",
+            "civilTwilightBegin": "2026-12-24T07:35:36-06:00",
+            "civilTwilightEnd": "2026-12-24T17:18:05-06:00",
+            "nauticalTwilightBegin": "2026-12-24T06:56:53-06:00",
+            "nauticalTwilightEnd": "2026-12-24T17:56:48-06:00",
+            "astronomicalTwilightBegin": "2026-12-24T06:19:52-06:00",
+            "astronomicalTwilightEnd": "2026-12-24T18:33:49-06:00"
+        },
+        "nwr": {
+            "transmitter": "WXK42",
+            "sameCode": "038017",
+            "areaBroadcast": "https://api.weather.gov/radio/WXK42/broadcast",
+            "pointBroadcast": "https://api.weather.gov/points/46.8772,-96.7898/radio"
+        }
+    }
+}

@@ -182,6 +182,70 @@ pub fn classify_rgba(px: [u8; 4]) -> u8 {
     level.clamp(1, 5)
 }
 
+/// Approximate precipitation level from an ECCC GeoMet radar pixel (opaque
+/// colour ramp: light blue/white = snow or very light rain, green = light
+/// rain, yellow = moderate, orange/red = heavy, magenta/purple = very heavy).
+pub fn classify_geomet_rgb(px: [u8; 4]) -> u8 {
+    if px[3] < 20 {
+        return 0;
+    }
+    let [r, g, b, _] = px;
+    let (r, g, b) = (r as i32, g as i32, b as i32);
+    if b >= r && b >= g {
+        // Blue family: snow / light rates. Lighter blues are weaker.
+        if r > 200 && g > 200 {
+            return 2; // white core
+        }
+        if r > 110 && b > 180 {
+            return 3; // purple-ish (heavier snow)
+        }
+        if b - r < 70 && g > 170 {
+            return 1; // pale blue (very light)
+        }
+        if r > 60 {
+            return 2;
+        }
+        return 1;
+    }
+    if g >= r && g >= b {
+        if r > 170 && g > 170 {
+            return 3; // yellow
+        }
+        if r > 120 {
+            return 2; // yellow-green
+        }
+        return 2; // green
+    }
+    // Red dominant: orange / red / magenta.
+    if b > 150 && g < 120 {
+        return 5; // magenta
+    }
+    if g > 150 {
+        return 3; // orange-yellow
+    }
+    if g > 70 {
+        return 4; // orange / red-orange
+    }
+    5 // deep red
+}
+
+/// Share of cells with any echo (0..100).
+pub fn frame_coverage_pct(frame: &SampledFrame) -> f64 {
+    let total = frame.cols * frame.rows;
+    if total == 0 {
+        return 0.0;
+    }
+    let mut hit = 0usize;
+    for row in 0..frame.rows {
+        for col in 0..frame.cols {
+            if frame.cell_level(col, row) > 0 {
+                hit += 1;
+            }
+        }
+    }
+    hit as f64 / total as f64 * 100.0
+}
+
 pub fn level_label(level: u8) -> &'static str {
     match level {
         0 => "none",
@@ -202,6 +266,9 @@ pub struct SampledFrame {
     pub rows: usize,
     /// `rows * 2 * cols` RGBA pixels; index = (row * 2 + seg) * cols + col.
     pub segs: Vec<Option<[u8; 4]>>,
+    /// Intensity level (0..5) per half-cell, from the source's own classifier.
+    /// Empty in hand-built frames, which fall back to `classify_rgba`.
+    pub levels: Vec<u8>,
     /// Coarse level sums used for motion estimation.
     pub coarse: Vec<f32>,
     pub cell_km: f64,
@@ -213,6 +280,11 @@ pub struct SampledFrame {
 impl SampledFrame {
     /// Level (0..5) of a terminal cell: the stronger of its two half-block pixels.
     pub fn cell_level(&self, col: usize, row: usize) -> u8 {
+        if self.levels.len() == self.segs.len() {
+            let top = self.levels[(row * 2) * self.cols + col];
+            let bottom = self.levels[(row * 2 + 1) * self.cols + col];
+            return top.max(bottom);
+        }
         let top = self.segs[(row * 2) * self.cols + col].map(classify_rgba).unwrap_or(0);
         let bottom = self.segs[(row * 2 + 1) * self.cols + col].map(classify_rgba).unwrap_or(0);
         top.max(bottom)
@@ -252,6 +324,7 @@ where
     let kpp = km_per_px(view.center_lat, z);
     let cell_km = view.cell_km();
     let mut segs = vec![None; rows * 2 * cols];
+    let mut levels = vec![0u8; rows * 2 * cols];
     let mut coarse = vec![0f32; COARSE_W * COARSE_H];
 
     for row in 0..rows {
@@ -277,7 +350,9 @@ where
                     let rgba = tile.pixel(lx, ly);
                     if rgba[3] >= 20 {
                         segs[(row * 2 + seg) * cols + col] = Some(rgba);
-                        cell_max = cell_max.max(classify_rgba(rgba));
+                        let lvl = classify_rgba(rgba);
+                        levels[(row * 2 + seg) * cols + col] = lvl;
+                        cell_max = cell_max.max(lvl);
                     }
                 }
             }
@@ -295,6 +370,7 @@ where
         cols,
         rows,
         segs,
+        levels,
         coarse,
         cell_km,
         km_per_px: kpp,
@@ -749,6 +825,7 @@ mod tests {
                 cols,
                 rows,
                 segs,
+                levels: Vec::new(),
                 coarse,
                 cell_km: view.cell_km(),
                 km_per_px: kpp,

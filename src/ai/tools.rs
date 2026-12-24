@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use crate::api::alerts::Alert;
 use crate::api::open_meteo::{HourSlot, WeatherData};
 use crate::config::SavedLocation;
+use crate::crosscheck::{CheckStatus, CrossCheck};
+use crate::sources::SourceInfo;
 use crate::radar::{level_label, RadarAnalysis, Track};
 use crate::units::{compass, Units};
 use crate::wmo;
@@ -20,6 +22,12 @@ pub struct ToolContext<'a> {
     pub alerts: &'a [Alert],
     pub alerts_note: Option<&'a str>,
     pub radar: Option<&'a RadarAnalysis>,
+    /// Primary forecast source behind `weather` (official tier when available).
+    pub source: Option<SourceInfo>,
+    /// Official vs third-party cross-check computed by the rule layer.
+    pub crosscheck: Option<&'a CrossCheck>,
+    /// Source of the radar frames, when loaded.
+    pub radar_source: Option<SourceInfo>,
     /// Current unix time (seconds).
     pub now_unix: i64,
 }
@@ -96,6 +104,12 @@ pub const TOOLS: &[ToolSpec] = &[
         },
         handler: tool_compute_trends,
     },
+    ToolSpec {
+        name: "cross_check_sources",
+        description: "Official vs third-party source cross-check: per-field comparison (current temperature, feels-like, wind, precipitation, next-12h summary, radar coverage), disagreement flags, confidence score and which source is trusted and why.",
+        parameters: || json!({"type": "object", "properties": {}, "required": []}),
+        handler: tool_cross_check_sources,
+    },
 ];
 
 pub fn find(name: &str) -> Option<&'static ToolSpec> {
@@ -141,6 +155,18 @@ fn hour_json(h: &HourSlot) -> Value {
     })
 }
 
+fn source_json(info: Option<SourceInfo>) -> Value {
+    match info {
+        Some(s) => json!({
+            "name": s.name,
+            "short": s.short,
+            "tier": s.tier.label(),
+            "tag": s.tag(),
+        }),
+        None => Value::Null,
+    }
+}
+
 fn round1(v: f64) -> f64 {
     if v.is_finite() {
         (v * 10.0).round() / 10.0
@@ -152,6 +178,7 @@ fn round1(v: f64) -> f64 {
 fn tool_get_current(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
     let c = &ctx.weather.current;
     Ok(json!({
+        "source": source_json(ctx.source),
         "location": ctx.location.label(),
         "time_local": c.time.format("%Y-%m-%dT%H:%M").to_string(),
         "temp_c": round1(c.temp_c),
@@ -200,7 +227,7 @@ fn tool_get_forecast(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
             })
         })
         .collect();
-    Ok(json!({"hours": hourly, "days": daily}))
+    Ok(json!({"source": source_json(ctx.source), "hours": hourly, "days": daily}))
 }
 
 fn tool_get_alerts(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
@@ -221,7 +248,7 @@ fn tool_get_alerts(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
             })
         })
         .collect();
-    Ok(json!({"count": alerts.len(), "alerts": alerts, "note": ctx.alerts_note}))
+    Ok(json!({"source": source_json(ctx.source), "count": alerts.len(), "alerts": alerts, "note": ctx.alerts_note}))
 }
 
 fn tool_get_radar_summary(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
@@ -230,6 +257,7 @@ fn tool_get_radar_summary(ctx: &ToolContext, _args: &Value) -> Result<Value, Str
     };
     Ok(json!({
         "available": true,
+        "source": source_json(ctx.radar_source),
         "frame_time_unix": r.frame_time,
         "is_forecast_frame": r.is_forecast,
         "frame_count": r.frame_count,
@@ -316,6 +344,7 @@ fn tool_compute_trends(ctx: &ToolContext, args: &Value) -> Result<Value, String>
         .collect();
 
     Ok(json!({
+        "source": source_json(ctx.source),
         "hours": slots.len(),
         "period_start": first.time.format("%H:%M").to_string(),
         "period_end": last.time.format("%H:%M").to_string(),
@@ -346,6 +375,49 @@ fn tool_compute_trends(ctx: &ToolContext, args: &Value) -> Result<Value, String>
     }))
 }
 
+fn tool_cross_check_sources(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
+    let Some(cc) = ctx.crosscheck else {
+        return Ok(json!({"available": false, "reason": "cross-check not computed yet"}));
+    };
+    let fields: Vec<Value> = cc
+        .fields
+        .iter()
+        .map(|f| {
+            json!({
+                "field": f.field,
+                "official_value": f.official.map(round1),
+                "third_party_value": f.third.map(round1),
+                "delta": f.delta.map(round1),
+                "unit": f.unit,
+                "threshold": f.threshold,
+                "status": f.status.tag(),
+                "agree": f.status == CheckStatus::Agree,
+                "disagree": f.status == CheckStatus::Disagree,
+                "missing": f.status == CheckStatus::Missing,
+                "note": f.note,
+            })
+        })
+        .collect();
+    let pref = match cc.preferred {
+        Some(p) => json!({"name": p.name, "short": p.short, "tier": p.tier.label(), "tag": p.tag(), "is_official": p.tier == crate::sources::Tier::Official}),
+        None => Value::Null,
+    };
+    Ok(json!({
+        "available": true,
+        "confidence": cc.confidence.label(),
+        "score": cc.score,
+        "single_source": cc.single_source,
+        "preferred_source": pref,
+        "reason": cc.reason,
+        "summary": cc.summary,
+        "agree": cc.agree,
+        "disagree": cc.disagree,
+        "missing": cc.missing,
+        "compared": cc.compared(),
+        "fields": fields,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,13 +430,13 @@ mod tests {
     }
 
     fn ctx<'a>(loc: &'a SavedLocation, w: &'a WeatherData, alerts: &'a [Alert], radar: Option<&'a RadarAnalysis>) -> ToolContext<'a> {
-        ToolContext { location: loc, units: Units::for_location(crate::config::UnitsSetting::Auto, loc), weather: w, alerts, alerts_note: None, radar, now_unix: w.now_unix() }
+        ToolContext { location: loc, units: Units::for_location(crate::config::UnitsSetting::Auto, loc), weather: w, alerts, alerts_note: None, radar, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix() }
     }
 
     #[test]
     fn registry_is_consistent() {
         let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
-        for expected in ["get_current", "get_forecast", "get_alerts", "get_radar_summary", "get_history", "compute_trends"] {
+        for expected in ["get_current", "get_forecast", "get_alerts", "get_radar_summary", "get_history", "compute_trends", "cross_check_sources"] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
         // Unique names, non-empty descriptions, valid parameter schemas.
@@ -429,6 +501,37 @@ mod tests {
         assert!((t["temp_change_c"].as_f64().unwrap() - (last - first)).abs() < 0.25);
         assert!(["falling", "rising", "steady"].contains(&t["temp_trend"].as_str().unwrap()));
         assert!(t["max_gust_kmh"].as_f64().unwrap() >= t["max_wind_kmh"].as_f64().unwrap());
+    }
+
+    #[test]
+    fn cross_check_tool_reports_fields_and_verdict() {
+        use crate::crosscheck::compare_forecasts;
+        use crate::sources::{ForecastSource, SourceId};
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        // Without a cross-check the tool says so.
+        let c = ctx(&loc, &w, &[], None);
+        let none = call(&c, "cross_check_sources", &json!({})).unwrap();
+        assert_eq!(none["available"], false);
+        // Official = Open-Meteo fixture with wind 20 km/h higher -> one field disagrees.
+        let mut official = w.clone();
+        official.current.wind_kmh += 20.0;
+        let cc = compare_forecasts(
+            &ForecastSource { source: SourceId::Nws.info(), data: official, stale: false },
+            &ForecastSource { source: SourceId::OpenMeteo.info(), data: w.clone(), stale: false },
+            None,
+            0,
+        );
+        let c = ToolContext { crosscheck: Some(&cc), source: Some(SourceId::Nws.info()), ..ctx(&loc, &w, &[], None) };
+        let v = call(&c, "cross_check_sources", &json!({})).unwrap();
+        assert_eq!(v["available"], true);
+        assert_eq!(v["disagree"], 1);
+        assert_eq!(v["preferred_source"]["tag"], "NWS·OFF");
+        let wind = v["fields"].as_array().unwrap().iter().find(|f| f["field"] == "wind speed").unwrap();
+        assert_eq!(wind["status"], "DISAGREE");
+        assert_eq!(wind["disagree"], true);
+        let cur = call(&c, "get_current", &json!({})).unwrap();
+        assert_eq!(cur["source"]["tier"], "OFFICIAL");
+        assert_eq!(cur["source"]["tag"], "NWS·OFF");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ai::tools::{self, ToolContext};
+use crate::crosscheck::CheckStatus;
 use crate::radar::level_label;
 use crate::units::compass_word;
 use crate::wmo;
@@ -89,6 +90,8 @@ pub struct Briefing {
     pub generated_at: i64,
     /// Extra status line, e.g. why the rule-based result is shown.
     pub note: Option<String>,
+    /// Source cross-check lines: confidence, trust decision and per-field notes.
+    pub crosscheck: Vec<String>,
 }
 
 impl Briefing {
@@ -476,6 +479,23 @@ pub fn flags(ctx: &ToolContext) -> Vec<Flag> {
         out.push(Flag { level, title: format!("{} alert ({})", a.event, a.source), detail });
     }
 
+    // Cross-check verdict: a disagreement is informational, not a hazard.
+    if let Some(cc) = ctx.crosscheck {
+        if cc.disagree > 0 {
+            out.push(Flag {
+                level: FlagLevel::Info,
+                title: format!("Source disagreement ({} field{})", cc.disagree, if cc.disagree == 1 { "" } else { "s" }),
+                detail: format!("{} Confidence {}. {}", cc.summary, cc.confidence.label(), cc.reason),
+            });
+        } else if cc.single_source && !cc.preferred_is_official() {
+            out.push(Flag {
+                level: FlagLevel::Info,
+                title: "Unverified source".into(),
+                detail: cc.summary.clone(),
+            });
+        }
+    }
+
     // Next 12 hours for short-term hazards.
     let t12 = tools::call(ctx, "compute_trends", &json!({"hours": 12})).unwrap_or(Value::Null);
     // Next 24 hours for longer hazards like snow totals.
@@ -718,19 +738,50 @@ pub fn radar_hint(ctx: &ToolContext) -> String {
     s
 }
 
+/// Lines describing the source cross-check for the briefing panel and the model digest.
+pub fn crosscheck_lines(ctx: &ToolContext) -> Vec<String> {
+    let Some(cc) = ctx.crosscheck else { return Vec::new() };
+    let mut out = Vec::new();
+    let pref = match cc.preferred {
+        Some(p) => format!("{} ({})", p.tag(), p.tier.label().to_lowercase()),
+        None => "none".into(),
+    };
+    out.push(format!(
+        "CONFIDENCE {} {}/100 · preferred {} · {} agree, {} disagree, {} n/a",
+        cc.confidence.label(),
+        cc.score,
+        pref,
+        cc.agree,
+        cc.disagree,
+        cc.missing
+    ));
+    out.push(format!("VERDICT: {} {}", cc.summary, cc.reason));
+    for f in &cc.fields {
+        out.push(format!("[{}] {}: {}", f.status.tag(), f.field, f.note));
+    }
+    out
+}
+
 /// Build the full rule-based briefing.
 pub fn build_rules_briefing(ctx: &ToolContext) -> Briefing {
     let mut flags = flags(ctx);
     flags.truncate(6);
+    let mut hint = radar_hint(ctx);
+    if let Some(cc) = ctx.crosscheck {
+        if cc.fields.iter().any(|f| f.field == "radar coverage" && f.status == CheckStatus::Disagree) {
+            hint.push_str(&format!(" Radar coverage cross-check disagrees ({} confidence).", cc.confidence.label()));
+        }
+    }
     Briefing {
         source: BriefSource::Rules,
         headline: headline(ctx),
         next12h: next_hours_text(ctx, 12),
         commute: commute_text(ctx),
         flags,
-        radar_hint: radar_hint(ctx),
+        radar_hint: hint,
         generated_at: ctx.now_unix,
         note: None,
+        crosscheck: crosscheck_lines(ctx),
     }
 }
 
@@ -750,7 +801,7 @@ mod tests {
     }
 
     fn ctx<'a>(loc: &'a SavedLocation, w: &'a WeatherData, alerts: &'a [Alert], radar: Option<&'a crate::radar::RadarAnalysis>) -> ToolContext<'a> {
-        ToolContext { location: loc, units: Units::for_location(UnitsSetting::Auto, loc), weather: w, alerts, alerts_note: None, radar, now_unix: w.now_unix() }
+        ToolContext { location: loc, units: Units::for_location(UnitsSetting::Auto, loc), weather: w, alerts, alerts_note: None, radar, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix() }
     }
 
     #[test]
@@ -765,6 +816,42 @@ mod tests {
         assert_eq!(b.radar_hint, "Radar is not loaded yet.");
         assert_eq!(b.source, BriefSource::Rules);
         assert!(b.next12h.len() < 900);
+        assert!(b.crosscheck.is_empty()); // no cross-check context -> no lines
+    }
+
+    #[test]
+    fn briefing_renders_crosscheck_and_flags_disagreement() {
+        use crate::crosscheck::{compare_forecasts, Confidence};
+        use crate::sources::{ForecastSource, SourceId};
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let mut official = w.clone();
+        official.current.temp_c += 5.0; // 5 C warmer than third party -> disagree
+        let cc = compare_forecasts(
+            &ForecastSource { source: SourceId::EcccCitypage.info(), data: official, stale: false },
+            &ForecastSource { source: SourceId::OpenMeteo.info(), data: w.clone(), stale: false },
+            None,
+            0,
+        );
+        let c = ToolContext { crosscheck: Some(&cc), ..ctx(&loc, &w, &[], None) };
+        let b = build_rules_briefing(&c);
+        assert_eq!(b.crosscheck.len(), 2 + cc.fields.len());
+        assert!(b.crosscheck[0].contains("CONFIDENCE"), "{:?}", b.crosscheck);
+        assert!(b.crosscheck[0].contains("ECCC·OFF"), "{:?}", b.crosscheck);
+        assert!(b.crosscheck.iter().any(|l| l.starts_with("[DISAGREE] current temp")), "{:?}", b.crosscheck);
+        assert!(b.flags.iter().any(|f| f.title.starts_with("Source disagreement")));
+        assert!(!b.flags.iter().any(|f| f.title == "Unverified source"));
+        // Agreeing sources produce no disagreement flag.
+        let cc_ok = compare_forecasts(
+            &ForecastSource { source: SourceId::EcccCitypage.info(), data: w.clone(), stale: false },
+            &ForecastSource { source: SourceId::OpenMeteo.info(), data: w.clone(), stale: false },
+            None,
+            0,
+        );
+        let c_ok = ToolContext { crosscheck: Some(&cc_ok), ..ctx(&loc, &w, &[], None) };
+        let b_ok = build_rules_briefing(&c_ok);
+        assert_eq!(cc_ok.confidence, Confidence::High);
+        assert!(b_ok.crosscheck[0].contains("HIGH 100/100"), "{:?}", b_ok.crosscheck);
+        assert!(!b_ok.flags.iter().any(|f| f.title.starts_with("Source disagreement")));
     }
 
     #[test]

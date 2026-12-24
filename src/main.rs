@@ -14,10 +14,11 @@ use weather_tui::api::{alerts, now_unix, open_meteo, rainviewer};
 use weather_tui::app::{Action, App, AppEvent, LocationData, RadarReady, RadarRequest};
 use weather_tui::cache::{cached_fetch, Cache};
 use weather_tui::config::{AiBackendSetting, Config, SavedLocation};
+use weather_tui::crosscheck;
 use weather_tui::radar::{self, GRID_COLS, GRID_ROWS};
+use weather_tui::sources::{self, radar_eccc, SourceId};
 use weather_tui::ui;
 
-const FORECAST_TTL: i64 = 600;
 const ALERTS_TTL: i64 = 300;
 const RADAR_INDEX_TTL: i64 = 300;
 const MAX_TILE_CACHE: usize = 400;
@@ -195,15 +196,20 @@ async fn run(args: Args) -> Result<(), String> {
 fn spawn_refresh(app: &App, client: &reqwest::Client, cache: &Cache, tx: &mpsc::UnboundedSender<AppEvent>) {
     let loc = app.active_location().clone();
     let seq = app.seq;
+    let official_first = app.config.official_first;
     let client = client.clone();
     let cache = cache.clone();
     let tx = tx.clone();
     tokio::spawn(async move {
         let now = now_unix();
-        let weather = cached_fetch(&cache, &format!("forecast_{}", loc.key()), FORECAST_TTL, now, || {
-            open_meteo::fetch_forecast(&client, loc.latitude, loc.longitude, now)
-        })
-        .await;
+        // Official first, third-party always (cross-check partner and fallback).
+        let chain = sources::fetch_forecast_sources(&client, &cache, &loc, official_first, now).await;
+        let weather = if chain.sources.is_empty() {
+            let msg = chain.errors.iter().map(|(s, e)| format!("{}: {e}", s.name)).collect::<Vec<_>>().join(" | ");
+            Err(format!("all forecast sources failed ({msg})"))
+        } else {
+            Ok(chain)
+        };
         let alerts = cached_fetch(&cache, &format!("alerts_{}", loc.key()), ALERTS_TTL, now, || {
             alerts::fetch_alerts(&client, loc.latitude, loc.longitude, &loc.country_code)
         })
@@ -220,6 +226,9 @@ fn spawn_model(app: &App, tx: &mpsc::UnboundedSender<AppEvent>) {
     let weather = data.weather.clone();
     let alerts = data.alerts.clone();
     let note = data.alerts_note.clone();
+    let source = data.source;
+    let crosscheck = data.crosscheck.clone();
+    let radar_source = app.radar.source;
     let radar_an = app.radar.analysis.clone();
     let intel = app.intel.clone();
     let tx = tx.clone();
@@ -231,6 +240,9 @@ fn spawn_model(app: &App, tx: &mpsc::UnboundedSender<AppEvent>) {
             alerts: &alerts,
             alerts_note: note.as_deref(),
             radar: radar_an.as_ref(),
+            source: Some(source),
+            crosscheck: Some(&crosscheck),
+            radar_source,
             now_unix: weather.now_unix(),
         };
         let briefing = intel.brief(&ctx).await;
@@ -280,17 +292,12 @@ async fn radar_worker(
     }
 }
 
-async fn build_radar(
+async fn ensure_rv_index(
     client: &reqwest::Client,
     cache: &Cache,
-    req: &RadarRequest,
-    tiles: &mut HashMap<(String, u8, u32, u32), Tile>,
+    now: i64,
     index: &mut Option<(i64, RadarIndex)>,
-) -> Result<RadarReady, String> {
-    let now = now_unix();
-    if tiles.len() > MAX_TILE_CACHE {
-        tiles.clear();
-    }
+) -> Result<(), String> {
     let need_index = match index {
         Some((at, _)) => !Cache::is_fresh(*at, now, RADAR_INDEX_TTL),
         None => true,
@@ -313,20 +320,21 @@ async fn build_radar(
             }
         }
     }
-    let idx = &index.as_ref().expect("index loaded above").1;
+    Ok(())
+}
 
-    // Last 12 past frames plus any nowcast frames (RainViewer currently sends nowcast only sometimes).
-    let past: Vec<&RadarFrameRef> = idx.past().collect();
-    let start = past.len().saturating_sub(12);
-    let mut frames: Vec<RadarFrameRef> = past[start..].iter().map(|f| (*f).clone()).collect();
-    frames.extend(idx.frames.iter().filter(|f| f.is_forecast).take(4).cloned());
-    if frames.is_empty() {
-        return Err("Radar index has no frames".into());
-    }
-
-    let needed = radar::tiles_needed(&req.view, GRID_COLS, GRID_ROWS);
+/// Download every missing tile for `frames` into the in-memory tile cache.
+/// Returns (tiles needed, tiles fetched OK, first error).
+async fn load_rv_tiles(
+    client: &reqwest::Client,
+    tiles: &mut HashMap<(String, u8, u32, u32), Tile>,
+    idx: &RadarIndex,
+    view: &radar::RadarView,
+    frames: &[RadarFrameRef],
+) -> (usize, usize, Option<String>) {
+    let needed = radar::tiles_needed(view, GRID_COLS, GRID_ROWS);
     let mut missing: Vec<(String, u8, u32, u32, String)> = Vec::new();
-    for f in &frames {
+    for f in frames {
         for &(tz, x, y) in &needed {
             if !tiles.contains_key(&(f.path.clone(), tz, x, y)) {
                 missing.push((f.path.clone(), tz, x, y, idx.tile_url(f, tz, x, y)));
@@ -359,10 +367,33 @@ async fn build_radar(
             }
         }
     }
+    (missing_count, ok_count, first_err)
+}
+
+/// Third-party RainViewer loop (up to 12 past frames + nowcast frames).
+async fn rainviewer_frames(
+    client: &reqwest::Client,
+    cache: &Cache,
+    req: &RadarRequest,
+    tiles: &mut HashMap<(String, u8, u32, u32), Tile>,
+    index: &mut Option<(i64, RadarIndex)>,
+) -> Result<Vec<radar::SampledFrame>, String> {
+    let now = now_unix();
+    ensure_rv_index(client, cache, now, index).await?;
+    let idx = &index.as_ref().expect("index loaded above").1;
+
+    // Last 12 past frames plus any nowcast frames (RainViewer sends nowcast only sometimes).
+    let past: Vec<&RadarFrameRef> = idx.past().collect();
+    let start = past.len().saturating_sub(12);
+    let mut frames: Vec<RadarFrameRef> = past[start..].iter().map(|f| (*f).clone()).collect();
+    frames.extend(idx.frames.iter().filter(|f| f.is_forecast).take(4).cloned());
+    if frames.is_empty() {
+        return Err("Radar index has no frames".into());
+    }
+    let (missing_count, ok_count, first_err) = load_rv_tiles(client, tiles, idx, &req.view, &frames).await;
     if missing_count > 0 && ok_count == 0 {
         return Err(first_err.unwrap_or_else(|| "Radar tiles could not be loaded".into()));
     }
-
     let mut sampled = Vec::with_capacity(frames.len());
     for f in &frames {
         let path = f.path.clone();
@@ -371,7 +402,72 @@ async fn build_radar(
         });
         sampled.push(sf);
     }
-    Ok(RadarReady { frames: sampled })
+    Ok(sampled)
+}
+
+/// Coverage share of the latest RainViewer frame (best effort, used only for the cross-check).
+async fn rainviewer_latest_coverage(
+    client: &reqwest::Client,
+    cache: &Cache,
+    req: &RadarRequest,
+    tiles: &mut HashMap<(String, u8, u32, u32), Tile>,
+    index: &mut Option<(i64, RadarIndex)>,
+) -> Result<f64, String> {
+    let now = now_unix();
+    ensure_rv_index(client, cache, now, index).await?;
+    let idx = &index.as_ref().expect("index loaded above").1;
+    let latest = idx.past().last().cloned().ok_or("RainViewer index has no past frames")?;
+    let frames = vec![latest];
+    let (_, _, first_err) = load_rv_tiles(client, tiles, idx, &req.view, &frames).await;
+    let f = &frames[0];
+    let path = f.path.clone();
+    let sf = radar::sample_frame(&req.view, GRID_COLS, GRID_ROWS, f.time, f.is_forecast, |z, x, y| {
+        tiles.get(&(path.clone(), z, x, y))
+    });
+    if first_err.is_some() && sf.segs.iter().all(|s| s.is_none()) {
+        return Err(first_err.unwrap_or_default());
+    }
+    Ok(radar::frame_coverage_pct(&sf))
+}
+
+async fn build_radar(
+    client: &reqwest::Client,
+    cache: &Cache,
+    req: &RadarRequest,
+    tiles: &mut HashMap<(String, u8, u32, u32), Tile>,
+    index: &mut Option<(i64, RadarIndex)>,
+) -> Result<RadarReady, String> {
+    let now = now_unix();
+    if tiles.len() > MAX_TILE_CACHE {
+        tiles.clear();
+    }
+
+    // Official tier first: ECCC GeoMet radar mosaic (rain + snow), when it covers the view.
+    let mut official_err: Option<String> = None;
+    if req.official_first && radar_eccc::covers(req.view.center_lat, req.view.center_lon) {
+        match radar_eccc::fetch_radar_frames(client, &req.view, GRID_COLS, GRID_ROWS, now).await {
+            Ok(frames) if !frames.is_empty() => {
+                let official_pct = radar::frame_coverage_pct(frames.last().expect("non-empty"));
+                // Third-party coverage for the cross-check; failure just means no radar cross-check.
+                let xcheck = match rainviewer_latest_coverage(client, cache, req, tiles, index).await {
+                    Ok(third_pct) => Some(crosscheck::compare_radar_coverage(official_pct, third_pct)),
+                    Err(_) => None,
+                };
+                return Ok(RadarReady { frames, source: SourceId::EcccRadar.info(), xcheck });
+            }
+            Ok(_) => official_err = Some("GeoMet radar returned no frames".into()),
+            Err(e) => official_err = Some(e),
+        }
+    }
+
+    // Third-party tier: RainViewer (fallback when official fails or does not cover).
+    match rainviewer_frames(client, cache, req, tiles, index).await {
+        Ok(frames) => Ok(RadarReady { frames, source: SourceId::RainViewer.info(), xcheck: None }),
+        Err(e) => Err(match official_err {
+            Some(oe) => format!("{oe}; RainViewer fallback failed: {e}"),
+            None => e,
+        }),
+    }
 }
 
 // ---------- TUI ----------
@@ -466,7 +562,11 @@ fn drain_actions(
                 let _ = radar_tx.send(Some(req));
             }
             Action::RefreshRadar => {
-                let req = RadarRequest { loc: app.active_location().clone(), view: app.radar.view };
+                let req = RadarRequest {
+                    loc: app.active_location().clone(),
+                    view: app.radar.view,
+                    official_first: app.config.official_first,
+                };
                 let _ = radar_tx.send(Some(req));
             }
             Action::SaveConfig => {
@@ -484,10 +584,19 @@ fn drain_actions(
 async fn run_print(app: &mut App, client: &reqwest::Client, cache: &Cache, note: Option<String>) -> Result<(), String> {
     let loc = app.active_location().clone();
     let now = now_unix();
-    let (weather, weather_stale) = cached_fetch(cache, &format!("forecast_{}", loc.key()), FORECAST_TTL, now, || {
-        open_meteo::fetch_forecast(client, loc.latitude, loc.longitude, now)
-    })
-    .await?;
+    let chain = sources::fetch_forecast_sources(client, cache, &loc, app.config.official_first, now).await;
+    if chain.sources.is_empty() {
+        let msg = chain.errors.iter().map(|(s, e)| format!("{}: {e}", s.name)).collect::<Vec<_>>().join(" | ");
+        return Err(format!("all forecast sources failed ({msg})"));
+    }
+    let cc = crosscheck::build_crosscheck(&chain.sources, None, now);
+    let primary = cc
+        .preferred
+        .and_then(|p| chain.sources.iter().find(|s| s.source.id == p.id))
+        .unwrap_or(&chain.sources[0]);
+    let weather = primary.data.clone();
+    let weather_stale = primary.stale;
+    let source = primary.source;
     let alerts_res = match cached_fetch(cache, &format!("alerts_{}", loc.key()), ALERTS_TTL, now, || {
         alerts::fetch_alerts(client, loc.latitude, loc.longitude, &loc.country_code)
     })
@@ -514,19 +623,34 @@ async fn run_print(app: &mut App, client: &reqwest::Client, cache: &Cache, note:
             radar_hint: String::new(),
             generated_at: 0,
             note: None,
+            crosscheck: Vec::new(),
         },
+        source,
+        all_sources: chain.sources.clone(),
+        source_errors: chain.errors.clone(),
+        crosscheck: cc,
     });
 
-    // Radar (best effort).
+    // Radar (best effort): official GeoMet first, RainViewer fallback.
     let mut tiles = HashMap::new();
     let mut index = None;
-    let req = RadarRequest { loc: loc.clone(), view: app.radar.view };
+    let req = RadarRequest {
+        loc: loc.clone(),
+        view: app.radar.view,
+        official_first: app.config.official_first,
+    };
     match build_radar(client, cache, &req, &mut tiles, &mut index).await {
         Ok(ready) => {
             app.radar.frames = ready.frames;
             app.radar.index = app.radar.frames.len().saturating_sub(1);
             app.radar.analysis = radar::analyze(&app.radar.frames, loc.latitude, loc.longitude);
             app.radar.ready = true;
+            app.radar.source = Some(ready.source);
+            app.radar.xcheck = ready.xcheck.clone();
+            if let Some(d) = app.data.as_mut() {
+                let cc = crosscheck::build_crosscheck(&d.all_sources, ready.xcheck.as_ref(), now_unix());
+                d.crosscheck = cc;
+            }
         }
         Err(e) => app.radar.error = Some(e),
     }
@@ -550,7 +674,18 @@ fn print_report(app: &App, note: Option<String>) {
     let w = &d.weather;
 
     println!("Weather TUI — {} ({:.4}, {:.4}) · units {}", loc.label(), loc.latitude, loc.longitude, units.temp_unit());
-    println!("Source: Open-Meteo forecast · local time {} ({}){}", w.current.time.format("%Y-%m-%d %H:%M"), w.timezone_abbreviation, if d.weather_stale { " · CACHED (offline)" } else { "" });
+    println!(
+        "Source: {} · local time {} ({}){}",
+        d.source.label(),
+        w.current.time.format("%Y-%m-%d %H:%M"),
+        w.timezone_abbreviation,
+        if d.weather_stale { " · CACHED (offline)" } else { "" }
+    );
+    println!("Cross-check: {} — confidence {} ({}/100); preferred {}", d.crosscheck.summary, d.crosscheck.confidence.label(), d.crosscheck.score, d.crosscheck.preferred.map(|p| p.tag()).unwrap_or_else(|| "none".into()));
+    println!("Sources tried: {}", d.all_sources.iter().map(|s| s.source.tag()).collect::<Vec<_>>().join(", "));
+    for (s, e) in &d.source_errors {
+        println!("  unavailable: {} — {e}", s.tag());
+    }
     if let Some(n) = note {
         println!("Note: {n}");
     }
@@ -616,6 +751,11 @@ fn print_report(app: &App, note: Option<String>) {
         println!("  Note:     {n}");
     }
     println!();
+    println!("SOURCE CROSS-CHECK [{} {}/100]", d.crosscheck.confidence.label(), d.crosscheck.score);
+    for line in &d.briefing.crosscheck {
+        println!("  {line}");
+    }
+    println!();
     println!("ALERTS [{}]", if loc.country_code.eq_ignore_ascii_case("CA") { "ECCC GeoMet" } else if loc.country_code.eq_ignore_ascii_case("US") { "NWS" } else { "none for this country" });
     if d.alerts.is_empty() {
         println!("  No active alerts.");
@@ -633,7 +773,10 @@ fn print_report(app: &App, note: Option<String>) {
         }
     }
     println!();
-    println!("RADAR [RainViewer]");
+    println!("RADAR [{}]", app.radar.source.map(|s| s.label()).unwrap_or_else(|| "no source".into()));
+    if let Some(x) = &app.radar.xcheck {
+        println!("  Coverage cross-check: [{}] {}", x.status.tag(), x.note);
+    }
     match (&app.radar.analysis, app.radar.frames.last()) {
         (Some(an), Some(frame)) => {
             let local = w.unix_to_local(an.frame_time).format("%a %H:%M").to_string();

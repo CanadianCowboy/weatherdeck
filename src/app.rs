@@ -13,7 +13,9 @@ use crate::ai::{Briefing, Intelligence};
 use crate::api::alerts::{Alert, AlertsResult};
 use crate::api::open_meteo::{GeocodeResult, WeatherData};
 use crate::config::{Config, SavedLocation};
+use crate::crosscheck::{self, CrossCheck, RadarCheck};
 use crate::radar::{self, RadarAnalysis, RadarView, SampledFrame, GRID_COLS, GRID_ROWS};
+use crate::sources::{ChainResult, ForecastSource, SourceInfo, Tier};
 use crate::units::Units;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,14 @@ pub struct LocationData {
     pub weather_stale: bool,
     pub alerts_stale: bool,
     pub briefing: Briefing,
+    /// Source of the displayed `weather` data (the trusted primary).
+    pub source: SourceInfo,
+    /// Every source that answered for this location (official first).
+    pub all_sources: Vec<ForecastSource>,
+    /// Sources that failed or were unavailable, with the reason.
+    pub source_errors: Vec<(SourceInfo, String)>,
+    /// Official vs third-party comparison and trust decision.
+    pub crosscheck: CrossCheck,
 }
 
 #[derive(Debug)]
@@ -85,6 +95,10 @@ pub struct RadarState {
     /// True once at least one radar fetch finished for the current view.
     pub ready: bool,
     pub last_request_s: i64,
+    /// Source of the loaded radar frames.
+    pub source: Option<SourceInfo>,
+    /// Radar coverage cross-check (official GeoMet vs RainViewer).
+    pub xcheck: Option<RadarCheck>,
 }
 
 impl RadarState {
@@ -99,6 +113,8 @@ impl RadarState {
             error: None,
             ready: false,
             last_request_s: 0,
+            source: None,
+            xcheck: None,
         }
     }
 }
@@ -108,12 +124,16 @@ impl RadarState {
 pub struct RadarRequest {
     pub loc: SavedLocation,
     pub view: RadarView,
+    /// Prefer official GeoMet radar when it covers the view.
+    pub official_first: bool,
 }
 
 /// Result from the radar worker.
 #[derive(Debug, Clone)]
 pub struct RadarReady {
     pub frames: Vec<SampledFrame>,
+    pub source: SourceInfo,
+    pub xcheck: Option<RadarCheck>,
 }
 
 #[derive(Debug)]
@@ -134,7 +154,7 @@ pub enum AppEvent {
     Refreshed {
         loc_key: String,
         seq: u64,
-        weather: Result<(WeatherData, bool), String>,
+        weather: Result<ChainResult, String>,
         alerts: Result<(AlertsResult, bool), String>,
     },
     Model {
@@ -234,12 +254,19 @@ impl App {
             alerts: &data.alerts,
             alerts_note: data.alerts_note.as_deref(),
             radar: self.radar.analysis.as_ref(),
+            source: Some(data.source),
+            crosscheck: Some(&data.crosscheck),
+            radar_source: self.radar.source,
             now_unix: data.weather.now_unix(),
         })
     }
 
     fn request_radar(&mut self) {
-        let req = RadarRequest { loc: self.active_location().clone(), view: self.radar.view };
+        let req = RadarRequest {
+            loc: self.active_location().clone(),
+            view: self.radar.view,
+            official_first: self.config.official_first,
+        };
         self.radar.loading = true;
         self.radar.error = None;
         self.radar.last_request_s = crate::api::now_unix();
@@ -278,57 +305,98 @@ impl App {
         &mut self,
         loc_key: String,
         seq: u64,
-        weather: Result<(WeatherData, bool), String>,
+        weather: Result<ChainResult, String>,
         alerts: Result<(AlertsResult, bool), String>,
     ) {
         if loc_key != self.active_location().key() || seq != self.seq {
             return;
         }
-        match weather {
-            Ok((w, stale)) => {
-                let (old_alerts, old_note, old_err, checked) = match self.data.take() {
-                    Some(d) => (d.alerts, d.alerts_note, d.alerts_error, d.alerts_checked),
-                    None => (Vec::new(), None, None, false),
-                };
-                self.data = Some(LocationData {
-                    weather: w,
-                    alerts: old_alerts,
-                    alerts_note: old_note,
-                    alerts_error: old_err,
-                    alerts_checked: checked,
-                    weather_stale: stale,
-                    alerts_stale: false,
-                    briefing: Briefing {
-                        source: crate::ai::BriefSource::Rules,
-                        headline: String::new(),
-                        next12h: String::new(),
-                        commute: String::new(),
-                        flags: Vec::new(),
-                        radar_hint: String::new(),
-                        generated_at: 0,
-                        note: None,
-                    },
-                });
-                self.load_state = LoadState::Ready;
-                self.refresh_due_s = crate::api::now_unix() + self.config.refresh_secs as i64;
-                if stale {
-                    self.status = "Offline: showing cached weather".into();
-                } else if self.status.starts_with("Refreshing") || self.status.starts_with("Weather refresh failed") {
-                    self.status.clear();
-                }
-                self.apply_alerts_result(alerts);
-                self.after_data_change(true);
+        let chain = match weather {
+            Ok(c) if !c.sources.is_empty() => c,
+            Ok(c) => {
+                let msg = c
+                    .errors
+                    .iter()
+                    .map(|(s, e)| format!("{}: {e}", s.short))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let msg = if msg.is_empty() { "no source returned data".to_string() } else { msg };
+                self.handle_refresh_failure(msg, alerts);
+                return;
             }
             Err(e) => {
-                if self.data.is_some() {
-                    self.status = format!("Weather refresh failed: {e}");
-                    self.apply_alerts_result(alerts);
-                    self.recompute_briefing();
-                } else {
-                    self.load_state = LoadState::Error(e);
-                    self.status = "Could not load weather. Press r to retry.".into();
-                }
+                self.handle_refresh_failure(e, alerts);
+                return;
             }
+        };
+        let now = crate::api::now_unix();
+        let radar_check = self.radar.xcheck.clone();
+        let cc = crosscheck::build_crosscheck(&chain.sources, radar_check.as_ref(), now);
+        // Trust policy: crosscheck.preferred wins (official, unless stale and third-party fresh).
+        let preferred = cc.preferred;
+        let primary = preferred
+            .and_then(|p| chain.sources.iter().find(|s| s.source.id == p.id))
+            .unwrap_or(&chain.sources[0]);
+        let (old_alerts, old_note, old_err, checked) = match self.data.take() {
+            Some(d) => (d.alerts, d.alerts_note, d.alerts_error, d.alerts_checked),
+            None => (Vec::new(), None, None, false),
+        };
+        let source = primary.source;
+        let stale = primary.stale;
+        let empty_brief = Briefing {
+            source: crate::ai::BriefSource::Rules,
+            headline: String::new(),
+            next12h: String::new(),
+            commute: String::new(),
+            flags: Vec::new(),
+            radar_hint: String::new(),
+            generated_at: 0,
+            note: None,
+            crosscheck: Vec::new(),
+        };
+        self.data = Some(LocationData {
+            weather: primary.data.clone(),
+            alerts: old_alerts,
+            alerts_note: old_note,
+            alerts_error: old_err,
+            alerts_checked: checked,
+            weather_stale: stale,
+            alerts_stale: false,
+            briefing: empty_brief,
+            source,
+            all_sources: chain.sources.clone(),
+            source_errors: chain.errors.clone(),
+            crosscheck: cc,
+        });
+        self.load_state = LoadState::Ready;
+        self.refresh_due_s = crate::api::now_unix() + self.config.refresh_secs as i64;
+        let official_err = chain
+            .errors
+            .iter()
+            .find(|(s, _)| s.tier == Tier::Official)
+            .map(|(s, e)| format!("{} unavailable ({e})", s.short));
+        if stale {
+            self.status = format!("Offline: showing cached weather ({})", source.tag());
+        } else if source.tier == Tier::ThirdParty {
+            self.status = match official_err {
+                Some(oe) => format!("{oe}; using {} (third-party fallback)", source.tag()),
+                None => format!("Using {} (third-party)", source.tag()),
+            };
+        } else if self.status.starts_with("Refreshing") || self.status.starts_with("Weather refresh failed") || self.status.starts_with("Official source unavailable") || self.status.starts_with("Using ") {
+            self.status.clear();
+        }
+        self.apply_alerts_result(alerts);
+        self.after_data_change(true);
+    }
+
+    fn handle_refresh_failure(&mut self, e: String, alerts: Result<(AlertsResult, bool), String>) {
+        if self.data.is_some() {
+            self.status = format!("Weather refresh failed: {e}");
+            self.apply_alerts_result(alerts);
+            self.recompute_briefing();
+        } else {
+            self.load_state = LoadState::Error(e);
+            self.status = "Could not load weather. Press r to retry.".into();
         }
     }
 
@@ -408,6 +476,23 @@ impl App {
                 self.radar.error = None;
                 self.radar.ready = true;
                 self.radar.last_request_s = crate::api::now_unix();
+                self.radar.source = Some(ready.source);
+                self.radar.xcheck = ready.xcheck.clone();
+                // Recompute the source cross-check with the radar coverage field included.
+                if let Some(d) = self.data.as_mut() {
+                    let cc = crosscheck::build_crosscheck(&d.all_sources, ready.xcheck.as_ref(), crate::api::now_unix());
+                    d.crosscheck = cc;
+                }
+                // A model briefing already shown keeps its text but gets fresh cross-check lines.
+                let lines = match self.tool_ctx() {
+                    Some(ctx) => crate::ai::rules::crosscheck_lines(&ctx),
+                    None => Vec::new(),
+                };
+                if let Some(d) = self.data.as_mut() {
+                    if d.briefing.edited_by_model() {
+                        d.briefing.crosscheck = lines;
+                    }
+                }
                 self.recompute_briefing();
                 // The radar hint improved: let the model rewrite with radar data.
                 if self.intel.has_model() && !self.model_waiting {

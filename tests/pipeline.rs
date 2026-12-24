@@ -30,6 +30,9 @@ fn context<'a>(
         alerts,
         alerts_note: None,
         radar: None,
+        source: None,
+        crosscheck: None,
+        radar_source: None,
         now_unix: w.now_unix(),
     }
 }
@@ -62,7 +65,7 @@ fn tool_registry_answers_every_documented_tool() {
     }];
     let ctx = context(&loc, &w, &alerts);
     let catalog = tools::catalog();
-    assert_eq!(catalog.as_array().unwrap().len(), 6);
+    assert_eq!(catalog.as_array().unwrap().len(), 7);
     for spec in tools::TOOLS {
         let v = tools::call(&ctx, spec.name, &json!({})).unwrap_or_else(|e| panic!("{}: {e}", spec.name));
         assert!(v.is_object(), "{} did not return an object", spec.name);

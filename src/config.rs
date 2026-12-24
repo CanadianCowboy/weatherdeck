@@ -18,6 +18,19 @@ impl Default for UnitsSetting {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeSetting {
+    Amber,
+    Green,
+}
+
+impl Default for ThemeSetting {
+    fn default() -> Self {
+        ThemeSetting::Amber
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AiBackendSetting {
@@ -117,6 +130,14 @@ pub struct Config {
     /// 0 = very wide view, 5 = close up. Each step halves the ground distance per cell.
     pub radar_zoom: u8,
     pub radar_loop: bool,
+    /// amber | green phosphor theme
+    pub theme: ThemeSetting,
+    /// Try official sources (ECCC/NWS, GeoMet radar) first; third-party is cross-check and fallback.
+    pub official_first: bool,
+    /// Radar scope sweep animation.
+    pub sweep: bool,
+    /// Capture mouse events (SGR mode). Keyboard always works.
+    pub mouse: bool,
     pub locations: Vec<SavedLocation>,
     pub ai: AiConfig,
 }
@@ -129,6 +150,10 @@ impl Default for Config {
             radar_refresh_secs: 300,
             radar_zoom: 2,
             radar_loop: true,
+            theme: ThemeSetting::Amber,
+            official_first: true,
+            sweep: true,
+            mouse: true,
             locations: vec![SavedLocation::winnipeg()],
             ai: AiConfig::default(),
         }
@@ -218,6 +243,20 @@ mod tests {
         assert_eq!(cfg.units, UnitsSetting::Imperial);
         assert_eq!(cfg.locations.len(), 1);
         assert_eq!(cfg.ai.backend, AiBackendSetting::Auto);
+        assert_eq!(cfg.theme, ThemeSetting::Amber);
+        assert!(cfg.official_first);
+    }
+
+    #[test]
+    fn theme_and_source_settings_round_trip() {
+        let mut cfg = Config::default();
+        cfg.theme = ThemeSetting::Green;
+        cfg.official_first = false;
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.theme, ThemeSetting::Green);
+        assert!(!back.official_first);
+        let green: Config = toml::from_str("theme = \"green\"\n").unwrap();
+        assert_eq!(green.theme, ThemeSetting::Green);
     }
 
     #[test]

@@ -821,6 +821,7 @@ mod tests {
             cols,
             rows,
             segs,
+            levels: Vec::new(),
             coarse: vec![0.0; radar::COARSE_W * radar::COARSE_H],
             cell_km: view.cell_km(),
             km_per_px: radar::km_per_px(view.center_lat, view.tile_zoom()),
@@ -857,7 +858,12 @@ mod tests {
                 radar_hint: "No precipitation on radar within 240 km of Winnipeg.".into(),
                 generated_at: 0,
                 note: None,
+                crosscheck: Vec::new(),
             },
+            source: crate::sources::SourceId::OpenMeteo.info(),
+            all_sources: Vec::new(),
+            source_errors: Vec::new(),
+            crosscheck: crate::crosscheck::build_crosscheck(&[], None, 0),
         });
         app.load_state = LoadState::Ready;
         app.set_tab(tab);

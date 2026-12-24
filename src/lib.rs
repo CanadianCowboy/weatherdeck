@@ -19,6 +19,7 @@ pub mod cache;
 pub mod clipboard;
 pub mod config;
 pub mod hits;
+pub mod locate;
 pub mod mapdata;
 pub mod theme;
 pub mod tactical;

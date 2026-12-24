@@ -1575,7 +1575,8 @@ fn draw_locations(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mu
             pal.base()
         };
         let marker = if i == app.loc_index { "▸" } else { " " };
-        let label = format!("{marker} {}. {:<26} {}", i + 1, truncate_chars(&loc.label(), 26), tactical::station_id(loc));
+        let home = if loc.home { "★" } else { " " };
+        let label = format!("{marker}{home} {}. {:<24} {}", i + 1, truncate_chars(&loc.label(), 24), tactical::station_id(loc));
         let row = Rect::new(inner.x, y, inner.width, 1);
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(pad_line(&label, inner.width as usize), style))).style(pal.base()),
@@ -1584,7 +1585,7 @@ fn draw_locations(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mu
         hits.add(row, HitTarget::LocationRow(i));
     }
     if inner.height >= 2 {
-        let hint = "Enter use · A add · X remove · R-click menu · Esc close";
+        let hint = "Enter use · A add · D detect · X remove · R-click menu · Esc close";
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(truncate_chars(hint, inner.width as usize), pal.dim_s()))).style(pal.base()),
             Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
@@ -2411,7 +2412,7 @@ mod tests {
         let menu = app.menu.clone().expect("location menu");
         assert_eq!(menu.title, "LOCATION 2");
         let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(&labels[..], &["Switch to location", "Rename location…", "Remove location", "Add location…"]);
+        assert_eq!(&labels[..], &["Switch to location", "Rename location…", "Remove location", "Add location…", "Detect location (auto)"]);
         // Rename (item 1): input mode, type, Enter saves.
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));

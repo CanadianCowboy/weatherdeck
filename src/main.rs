@@ -14,6 +14,7 @@ use weather_tui::api::{alerts, now_unix, open_meteo, rainviewer};
 use weather_tui::app::{Action, App, AppEvent, LocationData, RadarReady, RadarRequest};
 use weather_tui::cache::{cached_fetch, Cache};
 use weather_tui::config::{AiBackendSetting, Config, SavedLocation};
+use weather_tui::locate;
 use weather_tui::crosscheck;
 use weather_tui::radar::{self, GRID_COLS, GRID_ROWS};
 use weather_tui::sources::{self, radar_eccc, SourceId};
@@ -34,6 +35,7 @@ ARGS:
 
 OPTIONS:
     --print          Print a text report (current, hourly, daily, briefing, alerts, radar) and exit
+    --locate         Re-detect the machine location (IP lookup, timezone fallback) and save it as home
     --config <PATH>  Use this config file instead of the default
     --no-ai          Force the rule-based engine (ignore any configured model)
     -h, --help       Show this help
@@ -64,13 +66,14 @@ OPTIONAL MODEL (under the hood, never a chat UI):
 
 struct Args {
     print: bool,
+    locate: bool,
     config: Option<PathBuf>,
     place: Option<String>,
     no_ai: bool,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
-    let mut args = Args { print: false, config: None, place: None, no_ai: false };
+    let mut args = Args { print: false, locate: false, config: None, place: None, no_ai: false };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -83,6 +86,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 return Ok(None);
             }
             "--print" => args.print = true,
+            "--locate" => args.locate = true,
             "--no-ai" => args.no_ai = true,
             "--config" => {
                 let p = it.next().ok_or("--config needs a path")?;
@@ -138,6 +142,7 @@ fn find_or_add_location(cfg: &mut Config, new_loc: SavedLocation) -> (usize, boo
 
 async fn run(args: Args) -> Result<(), String> {
     let path = args.config.unwrap_or_else(Config::default_path);
+    let first_run = !path.exists();
     let (mut cfg, warn) = Config::load(&path);
     // --no-ai applies to this run only; it is never written back to the config file.
     let mut ai_cfg = cfg.ai.clone();
@@ -178,10 +183,32 @@ async fn run(args: Args) -> Result<(), String> {
         }
     }
 
+    // Auto-detect on first run (no config yet) and on --locate.
+    let mut status_note = warn;
+    let auto_locate = args.locate || (first_run && args.place.is_none());
+    if auto_locate {
+        let det = locate::detect(&client).await;
+        if first_run && args.place.is_none() && !args.locate {
+            // First run: the detected station is the only saved station.
+            let mut loc = det.location.clone();
+            loc.home = true;
+            cfg.locations = vec![loc];
+        } else {
+            let idx = locate::apply_detection(&mut cfg, &det);
+            if idx != 0 {
+                let loc = cfg.locations.remove(idx);
+                cfg.locations.insert(0, loc);
+            }
+        }
+        status_note = match cfg.save(&path) {
+            Ok(()) => Some(det.note.clone()),
+            Err(e) => Some(format!("{} (could not save config: {e})", det.note)),
+        };
+    }
+
     let cache = Cache::new(Cache::default_dir());
     let intel = Arc::new(Intelligence::from_config(&ai_cfg));
     let mut app = App::new(path.clone(), cfg, intel);
-    let status_note = warn;
 
     if args.print {
         return run_print(&mut app, &client, &cache, status_note).await;
@@ -248,6 +275,15 @@ fn spawn_model(app: &App, tx: &mpsc::UnboundedSender<AppEvent>) {
         };
         let briefing = intel.brief(&ctx).await;
         let _ = tx.send(AppEvent::Model { loc_key: loc.key(), seq, briefing });
+    });
+}
+
+fn spawn_detect(client: &reqwest::Client, tx: &mpsc::UnboundedSender<AppEvent>) {
+    let client = client.clone();
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let det = locate::detect(&client).await;
+        let _ = tx.send(AppEvent::Located(det));
     });
 }
 
@@ -589,6 +625,7 @@ fn handle_event(ev: AppEvent, app: &mut App) {
         AppEvent::Radar { loc_key, view, result } => app.apply_radar(loc_key, view, result),
         AppEvent::Geocode { query, result } => app.apply_geocode(query, result),
         AppEvent::Point { lat, lon, result } => app.apply_point_forecast(lat, lon, result),
+        AppEvent::Located(det) => app.apply_located(det),
         AppEvent::Tick(_) => {}
     }
 }
@@ -632,6 +669,7 @@ fn drain_actions(
                 let _ = out.flush();
             }
             Action::PointForecast { lat, lon, loc } => spawn_point_forecast(client.clone(), cache.clone(), loc, lat, lon, tx.clone()),
+            Action::DetectLocation => spawn_detect(client, tx),
         }
     }
 }

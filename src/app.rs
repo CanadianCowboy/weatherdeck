@@ -14,6 +14,7 @@ use crate::api::open_meteo::{GeocodeResult, WeatherData};
 use crate::config::{Config, SavedLocation, ThemeSetting};
 use crate::crosscheck::{self, CrossCheck, RadarCheck};
 use crate::hits::{HitMap, HitTarget, PanelKind};
+use crate::locate::{self, Detection};
 use crate::radar::{self, RadarAnalysis, RadarView, SampledFrame, GRID_COLS, GRID_ROWS};
 use crate::sources::{ChainResult, ForecastSource, SourceInfo, Tier};
 use crate::units::Units;
@@ -165,6 +166,7 @@ pub enum MenuAction {
     RemoveLocation(usize),
     AddLocation,
     OpenLocations,
+    DetectLocation,
     OpenAlert(usize),
     ToggleAlert(usize),
     ExpandAllAlerts(bool),
@@ -221,6 +223,7 @@ pub enum Action {
     RefreshRadar,
     CopyText(String),
     PointForecast { lat: f64, lon: f64, loc: SavedLocation },
+    DetectLocation,
 }
 
 #[derive(Debug)]
@@ -253,6 +256,7 @@ pub enum AppEvent {
         lon: f64,
         result: Result<ChainResult, String>,
     },
+    Located(Detection),
     Tick(i64),
 }
 
@@ -646,6 +650,21 @@ impl App {
         }
     }
 
+    /// Apply an auto-detection result: save it as the home station, select it
+    /// and reload weather + radar for it.
+    pub fn apply_located(&mut self, det: Detection) {
+        let mut cfg = self.config.clone();
+        let idx = locate::apply_detection(&mut cfg, &det);
+        if idx != 0 {
+            let loc = cfg.locations.remove(idx);
+            cfg.locations.insert(0, loc);
+        }
+        self.config = cfg;
+        self.set_location(0);
+        self.status = det.note.clone();
+        self.actions.push(Action::SaveConfig);
+    }
+
     pub fn apply_geocode(&mut self, query: String, result: Result<Vec<GeocodeResult>, String>) {
         self.add_busy = false;
         match result {
@@ -777,6 +796,10 @@ impl App {
                 self.set_location(prev);
             }
             KeyCode::Char('t') => self.toggle_theme(),
+            KeyCode::Char('d') => {
+                self.status = "Detecting location…".into();
+                self.actions.push(Action::DetectLocation);
+            }
             _ => match self.tab {
                 Tab::Dashboard => match key.code {
                     KeyCode::Up | KeyCode::Char('k') => self.scroll_active(-1),
@@ -908,6 +931,11 @@ impl App {
             KeyCode::Char('x') | KeyCode::Delete => {
                 let idx = self.picker_index.min(self.config.locations.len() - 1);
                 self.remove_location(idx);
+            }
+            KeyCode::Char('d') => {
+                self.mode = InputMode::Normal;
+                self.status = "Detecting location…".into();
+                self.actions.push(Action::DetectLocation);
             }
             _ => {}
         }
@@ -1494,6 +1522,7 @@ impl App {
                 push("Rename location…", MenuAction::RenameLocation(*i));
                 push("Remove location", MenuAction::RemoveLocation(*i));
                 push("Add location…", MenuAction::AddLocation);
+                push("Detect location (auto)", MenuAction::DetectLocation);
                 return (format!("LOCATION {}", i + 1), items);
             }
             HitTarget::Panel(PanelKind::Locations) => {
@@ -1502,18 +1531,21 @@ impl App {
                 push("Rename current location…", MenuAction::RenameLocation(i));
                 push("Remove current location", MenuAction::RemoveLocation(i));
                 push("Add location…", MenuAction::AddLocation);
+                push("Detect location (auto)", MenuAction::DetectLocation);
                 return ("LOCATIONS".into(), items);
             }
             HitTarget::Panel(PanelKind::Status) => {
                 push("Refresh data", MenuAction::Refresh);
                 push("Refresh radar", MenuAction::RefreshRadar);
                 push("Copy status line", MenuAction::Copy(self.status.clone()));
+                push("Detect location (auto)", MenuAction::DetectLocation);
                 push("Help", MenuAction::Tab(Tab::Help));
                 return ("STATUS".into(), items);
             }
             HitTarget::Panel(PanelKind::Help) => {
                 push("Open dashboard", MenuAction::Tab(Tab::Dashboard));
                 push("Locations…", MenuAction::OpenLocations);
+                push("Detect location (auto)", MenuAction::DetectLocation);
                 push("Switch theme (amber/green)", MenuAction::ToggleTheme);
                 return ("HELP".into(), items);
             }
@@ -1526,6 +1558,7 @@ impl App {
                 push("Refresh data", MenuAction::Refresh);
                 push("Refresh radar", MenuAction::RefreshRadar);
                 push("Locations…", MenuAction::OpenLocations);
+                push("Detect location (auto)", MenuAction::DetectLocation);
                 push("Switch theme (amber/green)", MenuAction::ToggleTheme);
                 push("Help", MenuAction::Tab(Tab::Help));
                 return ("CONSOLE".into(), items);
@@ -1578,6 +1611,11 @@ impl App {
         self.menu = None;
         match action {
             MenuAction::None | MenuAction::CloseMenu => {}
+            MenuAction::DetectLocation => {
+                self.mode = InputMode::Normal;
+                self.status = "Detecting location…".into();
+                self.actions.push(Action::DetectLocation);
+            }
             MenuAction::Copy(text) => {
                 self.status = format!("Copied {} chars (OSC 52)", text.chars().count());
                 self.actions.push(Action::CopyText(text));

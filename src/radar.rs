@@ -747,6 +747,108 @@ pub fn analyze(frames: &[SampledFrame], loc_lat: f64, loc_lon: f64) -> Option<Ra
     })
 }
 
+/// Confidence in the radar motion nowcast, with the reasons behind the score.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NowcastConfidence {
+    pub score: u8,
+    /// HIGH | MEDIUM | LOW
+    pub label: &'static str,
+    pub reasons: Vec<String>,
+    /// Short track line: state, direction/speed and ETA when known.
+    pub track_line: String,
+}
+
+/// Score the radar nowcast from frame count, frame span, motion strength and
+/// how well the track lines up with the saved location.
+pub fn nowcast_confidence(an: &RadarAnalysis) -> NowcastConfidence {
+    let mut score: i32 = 35;
+    let mut reasons: Vec<String> = Vec::new();
+    if an.frame_count >= 4 {
+        score += 15;
+        reasons.push(format!("{} frames", an.frame_count));
+    } else {
+        reasons.push(format!("only {} frame(s)", an.frame_count.max(1)));
+    }
+    if an.frame_span_min >= 30 {
+        score += 15;
+        reasons.push(format!("{} min of frames", an.frame_span_min));
+    } else if an.frame_span_min >= 15 {
+        score += 8;
+        reasons.push(format!("{} min of frames", an.frame_span_min));
+    } else {
+        reasons.push(format!("short {} min frame span", an.frame_span_min.max(0)));
+    }
+    let speed = an.motion_speed_kmh.unwrap_or(0.0);
+    if an.motion_dir_deg.is_some() && speed >= 5.0 {
+        score += 15;
+        reasons.push(format!("steady motion {:.0} km/h", speed));
+    } else {
+        score -= 5;
+        reasons.push("no clear motion".into());
+    }
+    match an.track {
+        Track::AtLocation => {
+            score += 20;
+            reasons.push("precipitation is over the location now".into());
+        }
+        Track::Likely => {
+            score += 15;
+            reasons.push("track lines up with the location".into());
+        }
+        Track::Possible => {
+            score += 3;
+            reasons.push("track only partly lines up".into());
+        }
+        Track::Unlikely => reasons.push("precipitation is not tracking toward the location".into()),
+        Track::None => reasons.push("no precipitation in view".into()),
+    }
+    if let Some(eta) = an.precip_eta_min {
+        if an.frame_span_min > 0 && eta <= an.frame_span_min as f64 * 2.0 {
+            score += 5;
+            reasons.push(format!("ETA {} min is near-term", eta.round()));
+        }
+    }
+    let score = score.clamp(0, 100) as u8;
+    let label = if score >= 70 {
+        "HIGH"
+    } else if score >= 45 {
+        "MEDIUM"
+    } else {
+        "LOW"
+    };
+    let motion = match (an.motion_dir_deg, an.motion_speed_kmh) {
+        (Some(dir), Some(sp)) if sp >= 5.0 => format!(", moving {} at {:.0} km/h", compass_word(dir), sp),
+        _ => String::new(),
+    };
+    let track_line = match an.track {
+        Track::None => "No precipitation in view".into(),
+        Track::AtLocation => format!("Precipitation over the location now{motion}"),
+        Track::Likely | Track::Possible => {
+            let state = if an.track == Track::Likely { "on track" } else { "partly on track" };
+            match an.precip_eta_min {
+                Some(m) if an.precip_distance_km.is_some() => format!(
+                    "Echo {:.0} km away, {state}{motion}, ETA {} min",
+                    an.precip_distance_km.unwrap_or(0.0),
+                    m.round() as i64
+                ),
+                _ => format!("Precipitation {state}{motion}"),
+            }
+        }
+        Track::Unlikely => format!("Precipitation in view, not tracking toward the location{motion}"),
+    };
+    NowcastConfidence { score, label, reasons, track_line }
+}
+
+fn compass_word(deg: f64) -> &'static str {
+    const NAMES: [&str; 16] = [
+        "north", "north-northeast", "northeast", "east-northeast", "east", "east-southeast", "southeast",
+        "south-southeast", "south", "south-southwest", "southwest", "west-southwest", "west", "west-northwest",
+        "northwest", "north-northwest",
+    ];
+    let idx = ((deg.rem_euclid(360.0) + 11.25) / 22.5).floor() as usize % 16;
+    NAMES[idx]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,5 +1154,56 @@ mod tests {
         let f = frame_half(0, 0, 0, 0);
         assert_eq!(f.cell_level(0, 0), 0);
         assert_eq!(f.cell_kind(0, 0), 0);
+    }
+
+    fn analysis_for(track: Track, frames: usize, span_min: i64, motion: Option<(f64, f64)>, eta: Option<f64>, dist: Option<f64>) -> RadarAnalysis {
+        let view = RadarView::new(49.8951, -97.1384, 2);
+        RadarAnalysis {
+            view,
+            frame_time: 1000,
+            is_forecast: false,
+            frame_count: frames,
+            frame_span_min: span_min,
+            coverage_pct: 10.0,
+            max_level: 3,
+            at_location_level: 0,
+            nearest_km: Some(12.0),
+            nearest_bearing_deg: Some(200.0),
+            motion_dir_deg: motion.map(|m| m.0),
+            motion_speed_kmh: motion.map(|m| m.1),
+            precip_distance_km: dist,
+            precip_eta_min: eta,
+            track,
+        }
+    }
+
+    #[test]
+    fn nowcast_confidence_rewards_frames_motion_and_alignment() {
+        let strong = analysis_for(Track::Likely, 6, 40, Some((45.0, 30.0)), Some(25.0), Some(12.0));
+        let c = nowcast_confidence(&strong);
+        assert_eq!(c.label, "HIGH", "{c:?}");
+        assert!(c.score >= 70, "{c:?}");
+        assert!(c.track_line.contains("on track"), "{}", c.track_line);
+        assert!(c.track_line.contains("northeast"), "{}", c.track_line);
+        assert!(c.track_line.contains("ETA 25 min"), "{}", c.track_line);
+        assert!(c.reasons.iter().any(|r| r.contains("6 frames")));
+        assert!(c.reasons.iter().any(|r| r.contains("lines up")));
+
+        let weak = analysis_for(Track::Possible, 2, 8, None, Some(60.0), Some(40.0));
+        let w = nowcast_confidence(&weak);
+        assert_eq!(w.label, "LOW", "{w:?}");
+        assert!(w.score < 45, "{w:?}");
+        assert!(w.reasons.iter().any(|r| r.contains("only 2 frame")));
+        assert!(w.reasons.iter().any(|r| r.contains("no clear motion")));
+        assert!(w.reasons.iter().any(|r| r.contains("partly")));
+
+        let overhead = analysis_for(Track::AtLocation, 4, 20, Some((90.0, 20.0)), Some(0.0), Some(0.0));
+        let o = nowcast_confidence(&overhead);
+        assert!(o.score >= 45, "{o:?}");
+        assert!(o.track_line.contains("over the location now"));
+        let clear = analysis_for(Track::None, 3, 20, None, None, None);
+        let cl = nowcast_confidence(&clear);
+        assert_eq!(cl.track_line, "No precipitation in view");
+        assert!(cl.reasons.iter().any(|r| r.contains("no precipitation in view")));
     }
 }

@@ -209,6 +209,9 @@ async fn run(args: Args) -> Result<(), String> {
     let cache = Cache::new(Cache::default_dir());
     let intel = Arc::new(Intelligence::from_config(&ai_cfg));
     let mut app = App::new(path.clone(), cfg, intel);
+    if let Some(saved) = cache.get::<weather_tui::ai::History>("history") {
+        app.history = saved.value;
+    }
 
     if args.print {
         return run_print(&mut app, &client, &cache, status_note).await;
@@ -258,6 +261,8 @@ fn spawn_model(app: &App, tx: &mpsc::UnboundedSender<AppEvent>) {
     let crosscheck = data.crosscheck.clone();
     let radar_source = app.radar.source;
     let radar_an = app.radar.analysis.clone();
+    let history = app.history.clone();
+    let previous = app.previous_sample.clone();
     let intel = app.intel.clone();
     let tx = tx.clone();
     tokio::spawn(async move {
@@ -272,6 +277,8 @@ fn spawn_model(app: &App, tx: &mpsc::UnboundedSender<AppEvent>) {
             crosscheck: Some(&crosscheck),
             radar_source,
             now_unix: weather.now_unix(),
+            history: Some(&history),
+            previous: previous.as_ref(),
         };
         let briefing = intel.brief(&ctx).await;
         let _ = tx.send(AppEvent::Model { loc_key: loc.key(), seq, briefing });
@@ -659,6 +666,9 @@ fn drain_actions(
                     app.status = format!("Could not save config: {e}");
                 }
             }
+            Action::SaveHistory => {
+                cache.put("history", weather_tui::api::now_unix(), &app.history);
+            }
             Action::Geocode(q) => spawn_geocode(client, q, tx),
             Action::CopyText(text) => {
                 // OSC 52: terminal sets the clipboard; works locally and over SSH.
@@ -705,7 +715,8 @@ async fn run_print(app: &mut App, client: &reqwest::Client, cache: &Cache, note:
         let msg = chain.errors.iter().map(|(s, e)| format!("{}: {e}", s.name)).collect::<Vec<_>>().join(" | ");
         return Err(format!("all forecast sources failed ({msg})"));
     }
-    let cc = crosscheck::build_crosscheck(&chain.sources, None, now);
+    let now_ref = crosscheck::reference_time(&chain.sources);
+    let cc = crosscheck::build_crosscheck(&chain.sources, None, now_ref);
     let primary = cc
         .preferred
         .and_then(|p| chain.sources.iter().find(|s| s.source.id == p.id))
@@ -734,6 +745,8 @@ async fn run_print(app: &mut App, client: &reqwest::Client, cache: &Cache, note:
             source: weather_tui::ai::BriefSource::Rules,
             headline: String::new(),
             next12h: String::new(),
+            changes: String::new(),
+            history: String::new(),
             commute: String::new(),
             flags: Vec::new(),
             radar_hint: String::new(),
@@ -765,7 +778,8 @@ async fn run_print(app: &mut App, client: &reqwest::Client, cache: &Cache, note:
             app.radar.source = Some(ready.source);
             app.radar.xcheck = ready.xcheck.clone();
             if let Some(d) = app.data.as_mut() {
-                let cc = crosscheck::build_crosscheck(&d.all_sources, ready.xcheck.as_ref(), now_unix());
+                let now_ref = crosscheck::reference_time(&d.all_sources);
+                let cc = crosscheck::build_crosscheck(&d.all_sources, ready.xcheck.as_ref(), now_ref);
                 d.crosscheck = cc;
             }
         }
@@ -799,6 +813,9 @@ fn print_report(app: &App, note: Option<String>) {
         if d.weather_stale { " · CACHED (offline)" } else { "" }
     );
     println!("Cross-check: {} — confidence {} ({}/100); preferred {}", d.crosscheck.summary, d.crosscheck.confidence.label(), d.crosscheck.score, d.crosscheck.preferred.map(|p| p.tag()).unwrap_or_else(|| "none".into()));
+    for r in &d.crosscheck.reasons {
+        println!("  why: {r}");
+    }
     println!("Sources tried: {}", d.all_sources.iter().map(|s| s.source.tag()).collect::<Vec<_>>().join(", "));
     for (s, e) in &d.source_errors {
         println!("  unavailable: {} — {e}", s.tag());
@@ -856,6 +873,8 @@ fn print_report(app: &App, note: Option<String>) {
     println!("  Headline: {}", d.briefing.headline);
     println!("  Next 12h: {}", d.briefing.next12h);
     println!("  Commute:  {}", d.briefing.commute);
+    println!("  Changed:  {}", d.briefing.changes);
+    println!("  History:  {}", d.briefing.history);
     if d.briefing.flags.is_empty() {
         println!("  Flags:    none");
     } else {

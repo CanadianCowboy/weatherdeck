@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::{status_error, USER_AGENT};
+use crate::units::Units;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Alert {
@@ -41,6 +42,109 @@ impl Alert {
     pub fn is_urgent(&self) -> bool {
         self.rank() >= 3
     }
+
+    /// Unix timestamp when the alert ends (prefers `ends`, falls back to `expires`).
+    pub fn ends_unix(&self) -> Option<i64> {
+        parse_time_unix(&self.ends).or_else(|| parse_time_unix(&self.expires))
+    }
+
+    /// Plain-language time status relative to `now`, e.g. "ends in 2 h 05 min".
+    pub fn time_phrase(&self, now: i64) -> String {
+        let Some(end) = self.ends_unix() else {
+            return String::new();
+        };
+        let mins = (end - now) / 60;
+        if mins < 0 {
+            format!("ended {} ago", duration_phrase(-mins.min(60 * 24 * 7)))
+        } else if mins < 60 {
+            format!("ends in {mins} min")
+        } else if mins < 60 * 24 {
+            format!("ends in {} h {:02} min", mins / 60, mins % 60)
+        } else {
+            format!("ends in {} days", mins / (60 * 24))
+        }
+    }
+}
+
+fn duration_phrase(mins: i64) -> String {
+    if mins < 60 {
+        format!("{mins} min")
+    } else if mins < 60 * 24 {
+        format!("{} h {:02} min", mins / 60, mins % 60)
+    } else {
+        format!("{} days", mins / (60 * 24))
+    }
+}
+
+/// Parse an ISO-8601 / RFC-3339 alert timestamp into unix seconds.
+pub fn parse_time_unix(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+        return Some(dt.timestamp());
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(t, fmt) {
+            return Some(ndt.and_utc().timestamp());
+        }
+    }
+    None
+}
+
+/// Plain-language "what this means for you" for an alert, based on its event
+/// name and severity. Works without a model.
+pub fn alert_meaning(a: &Alert, _units: Units) -> String {
+    let ev = a.event.to_lowercase();
+    let sev = a.severity.to_lowercase();
+    let body = if ev.contains("freezing rain") || ev.contains("ice storm") || ev.contains("freezing drizzle") {
+        "Ice can build on roads, trees and power lines. Avoid travel if you can, watch for power outages and keep a flashlight handy."
+    } else if ev.contains("blizzard") || ev.contains("winter storm") || ev.contains("snow squall") || ev.contains("snowfall") || ev.contains("winter weather") {
+        "Snow and poor visibility will make roads and walkways slippery. Allow extra travel time, carry warm layers and check the forecast before heading out."
+    } else if ev.contains("extreme cold") || ev.contains("cold warning") || ev.contains("wind chill") || ev.contains("cold") {
+        "Exposed skin can freeze in minutes. Cover hands and face, limit time outdoors and check on neighbours who live alone."
+    } else if ev.contains("heat") {
+        "Heat can make you ill. Drink water often, stay in shade or air conditioning and check on people who live alone."
+    } else if ev.contains("wind") {
+        "Strong gusts can break branches, cause power outages and push vehicles on open roads. Secure loose objects and allow extra time."
+    } else if ev.contains("flood") || ev.contains("rainfall") || ev.contains("rain") {
+        "Heavy rain can flood low spots, basements and underpasses. Do not drive through water and keep drains clear."
+    } else if ev.contains("thunderstorm") || ev.contains("tornado") || ev.contains("severe thunder") {
+        "Severe storms can bring lightning, hail and damaging winds. Move indoors, stay away from windows and keep a charged phone nearby."
+    } else if ev.contains("fog") {
+        "Visibility is low. Slow down, use low-beam headlights and leave extra distance."
+    } else if ev.contains("air quality") || ev.contains("smog") || ev.contains("smoke") {
+        "Poor air can make breathing hard. Limit outdoor exertion and keep windows closed."
+    } else if ev.contains("special weather") || ev.contains("statement") || ev.contains("advisory") {
+        "Be aware: conditions may change. Check the latest forecast before travel or outdoor plans."
+    } else if sev == "extreme" || sev == "severe" {
+        "This is a serious weather alert. Stay indoors if you can and check local updates."
+    } else if sev == "moderate" || sev == "watch" {
+        "Conditions may become hazardous. Watch for updates and plan around the weather."
+    } else {
+        "Be aware of changing conditions. Check the latest forecast before heading out."
+    };
+    body.to_string()
+}
+
+/// End time used for ordering: alerts that end sooner sort first, expired
+/// alerts and alerts without an end time sort last.
+fn end_key(a: &Alert, now: i64) -> i64 {
+    match a.ends_unix() {
+        Some(t) if now == 0 || t >= now => t,
+        _ => i64::MAX,
+    }
+}
+
+/// Rank alerts by severity first, then by time (soonest ending first).
+pub fn sort_alerts_at(alerts: &mut [Alert], now: i64) {
+    alerts.sort_by(|a, b| {
+        b.rank()
+            .cmp(&a.rank())
+            .then_with(|| end_key(a, now).cmp(&end_key(b, now)))
+            .then_with(|| a.event.cmp(&b.event))
+    });
 }
 
 /// Alerts plus a short status note (e.g. "source not available for this country").
@@ -401,5 +505,73 @@ mod tests {
         let multipoly = serde_json::json!({"type":"MultiPolygon","coordinates":[[[[20,20],[30,20],[30,30],[20,30],[20,20]]]]});
         assert!(point_in_geometry(25.0, 25.0, &multipoly));
         assert!(!point_in_geometry(5.0, 5.0, &multipoly));
+    }
+
+    fn alert(event: &str, severity: &str, ends: &str) -> Alert {
+        Alert {
+            source: "ECCC".into(),
+            event: event.into(),
+            severity: severity.into(),
+            areas: "Winnipeg".into(),
+            headline: format!("{event} - Winnipeg"),
+            description: String::new(),
+            instruction: String::new(),
+            expires: ends.into(),
+            ends: ends.into(),
+        }
+    }
+
+    #[test]
+    fn alerts_rank_by_severity_then_ending_time() {
+        let now = parse_time_unix("2026-12-24T12:00:00Z").unwrap();
+        let mut list = vec![
+            alert("Snowfall Warning", "severe", "2026-12-25T12:00:00Z"),      // later
+            alert("Special weather statement", "moderate", "2026-12-24T13:00:00Z"),
+            alert("Winter Storm Warning", "severe", "2026-12-24T18:00:00Z"), // sooner, same severity
+            alert("Extreme Cold Warning", "extreme", "2026-12-26T12:00:00Z"),
+            alert("Blowing Snow Advisory", "minor", "2026-12-24T12:30:00Z"),
+        ];
+        sort_alerts_at(&mut list, now);
+        let names: Vec<&str> = list.iter().map(|a| a.event.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Extreme Cold Warning",
+                "Winter Storm Warning",
+                "Snowfall Warning",
+                "Special weather statement",
+                "Blowing Snow Advisory"
+            ]
+        );
+        // Time phrase and end parsing.
+        let soon = alert("Snowfall Warning", "severe", "2026-12-24T14:05:00Z");
+        assert_eq!(soon.ends_unix(), Some(now + 2 * 3600 + 5 * 60));
+        assert_eq!(soon.time_phrase(now), "ends in 2 h 05 min");
+        let mins = alert("Snowfall Warning", "severe", "2026-12-24T12:40:00Z");
+        assert_eq!(mins.time_phrase(now), "ends in 40 min");
+        let past = alert("Snowfall Warning", "severe", "2026-12-24T10:00:00Z");
+        assert!(past.time_phrase(now).starts_with("ended"));
+        assert_eq!(alert("Fog", "minor", "").time_phrase(now), "");
+        // An expired alert of the same severity sorts after a live one.
+        let mut pair = vec![past.clone(), alert("Snowfall Warning", "severe", "2026-12-24T18:00:00Z")];
+        sort_alerts_at(&mut pair, now);
+        assert_eq!(pair[0].time_phrase(now), "ends in 6 h 00 min");
+        assert_eq!(parse_time_unix("2026-12-24T12:00:00-06:00"), Some(now + 6 * 3600));
+    }
+
+    #[test]
+    fn alert_meaning_is_plain_language_by_event() {
+        let loc = crate::config::SavedLocation::winnipeg();
+        let units = Units::for_location(crate::config::UnitsSetting::Auto, &loc);
+        let snow = alert_meaning(&alert("Snowfall Warning", "severe", ""), units);
+        assert!(snow.contains("slippery") || snow.contains("snow"), "{snow}");
+        let ice = alert_meaning(&alert("Freezing Rain Warning", "severe", ""), units);
+        assert!(ice.contains("Ice"), "{ice}");
+        let cold = alert_meaning(&alert("Extreme Cold Warning", "extreme", ""), units);
+        assert!(cold.contains("skin"), "{cold}");
+        let wind = alert_meaning(&alert("Wind Warning", "severe", ""), units);
+        assert!(wind.contains("gust"), "{wind}");
+        let generic = alert_meaning(&alert("Something New", "unknown", ""), units);
+        assert!(generic.contains("Be aware"), "{generic}");
     }
 }

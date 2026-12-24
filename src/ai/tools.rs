@@ -6,12 +6,13 @@
 
 use serde_json::{json, Value};
 
-use crate::api::alerts::Alert;
+use crate::ai::history::{History, Sample};
+use crate::api::alerts::{alert_meaning, sort_alerts_at, Alert};
 use crate::api::open_meteo::{HourSlot, WeatherData};
 use crate::config::SavedLocation;
 use crate::crosscheck::{CheckStatus, CrossCheck};
 use crate::sources::SourceInfo;
-use crate::radar::{level_label, RadarAnalysis, Track};
+use crate::radar::{level_label, nowcast_confidence, RadarAnalysis, Track};
 use crate::units::{compass, Units};
 use crate::wmo;
 
@@ -30,6 +31,10 @@ pub struct ToolContext<'a> {
     pub radar_source: Option<SourceInfo>,
     /// Current unix time (seconds).
     pub now_unix: i64,
+    /// Cached refresh history for all saved locations (may be empty).
+    pub history: Option<&'a History>,
+    /// Snapshot from the previous refresh of this location, when available.
+    pub previous: Option<&'a Sample>,
 }
 
 pub type ToolHandler = fn(&ToolContext, &Value) -> Result<Value, String>;
@@ -103,6 +108,18 @@ pub const TOOLS: &[ToolSpec] = &[
             })
         },
         handler: tool_compute_trends,
+    },
+    ToolSpec {
+        name: "get_refresh_changes",
+        description: "What changed since the last refresh for this location: deltas in temperature, feels-like, wind, pressure, precipitation and conditions, with the time since the previous snapshot.",
+        parameters: || json!({"type": "object", "properties": {}, "required": []}),
+        handler: tool_get_refresh_changes,
+    },
+    ToolSpec {
+        name: "get_history_trends",
+        description: "Trend over the cached refresh history for this location: sample count, time span, temperature trend and range, pressure and wind change, precipitation total.",
+        parameters: || json!({"type": "object", "properties": {}, "required": []}),
+        handler: tool_get_history_trends,
     },
     ToolSpec {
         name: "cross_check_sources",
@@ -231,11 +248,16 @@ fn tool_get_forecast(ctx: &ToolContext, args: &Value) -> Result<Value, String> {
 }
 
 fn tool_get_alerts(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
-    let alerts: Vec<Value> = ctx
-        .alerts
+    let now = ctx.now_unix;
+    let mut ranked: Vec<Alert> = ctx.alerts.to_vec();
+    sort_alerts_at(&mut ranked, now);
+    let alerts: Vec<Value> = ranked
         .iter()
-        .map(|a| {
+        .enumerate()
+        .map(|(i, a)| {
+            let ends_in = a.ends_unix().map(|t| (t - now) / 60);
             json!({
+                "priority": i + 1,
                 "source": a.source,
                 "event": a.event,
                 "severity": a.severity,
@@ -244,6 +266,9 @@ fn tool_get_alerts(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
                 "headline": a.headline,
                 "expires": a.expires,
                 "ends": a.ends,
+                "ends_in_minutes": ends_in,
+                "time_note": a.time_phrase(now),
+                "meaning": alert_meaning(a, ctx.units),
                 "instruction": a.instruction
             })
         })
@@ -255,8 +280,15 @@ fn tool_get_radar_summary(ctx: &ToolContext, _args: &Value) -> Result<Value, Str
     let Some(r) = ctx.radar else {
         return Ok(json!({"available": false, "reason": "radar frames not loaded yet"}));
     };
+    let nc = nowcast_confidence(r);
     Ok(json!({
         "available": true,
+        "nowcast": {
+            "confidence": nc.label,
+            "score": nc.score,
+            "reasons": nc.reasons,
+            "track_summary": nc.track_line,
+        },
         "source": source_json(ctx.radar_source),
         "frame_time_unix": r.frame_time,
         "is_forecast_frame": r.is_forecast,
@@ -375,6 +407,41 @@ fn tool_compute_trends(ctx: &ToolContext, args: &Value) -> Result<Value, String>
     }))
 }
 
+fn tool_get_refresh_changes(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
+    Ok(json!({
+        "available": ctx.previous.is_some(),
+        "previous_at_unix": ctx.previous.map(|p| p.at_unix),
+        "text": crate::ai::rules::changes_text(ctx),
+    }))
+}
+
+fn tool_get_history_trends(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
+    let key = ctx.location.key();
+    let saved = ctx.history.map(|h| h.samples(&key).len()).unwrap_or(0);
+    let trend = ctx.history.and_then(|h| h.trend(&key));
+    let text = crate::ai::rules::history_text(ctx);
+    match trend {
+        Some(t) => Ok(json!({
+            "available": true,
+            "samples": t.samples,
+            "span_minutes": t.span_min,
+            "temp_start_c": round1(t.temp_start_c),
+            "temp_latest_c": round1(t.temp_latest_c),
+            "temp_change_c": round1(t.temp_change_c),
+            "temp_min_c": round1(t.temp_min_c),
+            "temp_max_c": round1(t.temp_max_c),
+            "temp_trend": t.temp_trend,
+            "pressure_change_hpa": round1(t.pressure_change_hpa),
+            "pressure_trend": t.pressure_trend,
+            "wind_change_kmh": round1(t.wind_change_kmh),
+            "wind_latest_kmh": round1(t.wind_latest_kmh),
+            "precip_total_mm": round1(t.precip_total_mm),
+            "text": text,
+        })),
+        None => Ok(json!({"available": false, "samples": saved, "text": text})),
+    }
+}
+
 fn tool_cross_check_sources(ctx: &ToolContext, _args: &Value) -> Result<Value, String> {
     let Some(cc) = ctx.crosscheck else {
         return Ok(json!({"available": false, "reason": "cross-check not computed yet"}));
@@ -395,6 +462,7 @@ fn tool_cross_check_sources(ctx: &ToolContext, _args: &Value) -> Result<Value, S
                 "disagree": f.status == CheckStatus::Disagree,
                 "missing": f.status == CheckStatus::Missing,
                 "note": f.note,
+                "explanation": if f.status == CheckStatus::Disagree { crate::crosscheck::explain_field(f) } else { String::new() },
             })
         })
         .collect();
@@ -409,6 +477,7 @@ fn tool_cross_check_sources(ctx: &ToolContext, _args: &Value) -> Result<Value, S
         "single_source": cc.single_source,
         "preferred_source": pref,
         "reason": cc.reason,
+        "reasons": cc.reasons,
         "summary": cc.summary,
         "agree": cc.agree,
         "disagree": cc.disagree,
@@ -430,13 +499,23 @@ mod tests {
     }
 
     fn ctx<'a>(loc: &'a SavedLocation, w: &'a WeatherData, alerts: &'a [Alert], radar: Option<&'a RadarAnalysis>) -> ToolContext<'a> {
-        ToolContext { location: loc, units: Units::for_location(crate::config::UnitsSetting::Auto, loc), weather: w, alerts, alerts_note: None, radar, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix() }
+        ToolContext { location: loc, units: Units::for_location(crate::config::UnitsSetting::Auto, loc), weather: w, alerts, alerts_note: None, radar, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix(), history: None, previous: None }
     }
 
     #[test]
     fn registry_is_consistent() {
         let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
-        for expected in ["get_current", "get_forecast", "get_alerts", "get_radar_summary", "get_history", "compute_trends", "cross_check_sources"] {
+        for expected in [
+            "get_current",
+            "get_forecast",
+            "get_alerts",
+            "get_radar_summary",
+            "get_history",
+            "compute_trends",
+            "get_refresh_changes",
+            "get_history_trends",
+            "cross_check_sources",
+        ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
         // Unique names, non-empty descriptions, valid parameter schemas.
@@ -548,5 +627,80 @@ mod tests {
         let a = call(&c, "get_alerts", &json!({})).unwrap();
         assert_eq!(a["count"], 1);
         assert_eq!(a["alerts"][0]["event"], "Snowfall Warning");
+    }
+
+    #[test]
+    fn alert_tool_ranks_by_time_and_includes_meaning() {
+        use crate::api::alerts::parse_time_unix;
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let mk = |event: &str, sev: &str, ends: &str| Alert {
+            source: "ECCC".into(), event: event.into(), severity: sev.into(), areas: "Winnipeg".into(),
+            headline: format!("{event} - Winnipeg"), description: String::new(), instruction: String::new(),
+            expires: ends.into(), ends: ends.into(),
+        };
+        let alerts = vec![
+            mk("Snowfall Warning", "severe", "2026-12-25T12:00:00Z"),
+            mk("Winter Storm Warning", "severe", "2026-12-24T18:00:00Z"),
+            mk("Extreme Cold Warning", "extreme", "2026-12-26T12:00:00Z"),
+        ];
+        let now = parse_time_unix("2026-12-24T12:00:00Z").unwrap();
+        let c = ToolContext { now_unix: now, ..ctx(&loc, &w, &alerts, None) };
+        let v = call(&c, "get_alerts", &json!({})).unwrap();
+        assert_eq!(v["alerts"][0]["event"], "Extreme Cold Warning");
+        assert_eq!(v["alerts"][1]["event"], "Winter Storm Warning");
+        assert_eq!(v["alerts"][2]["event"], "Snowfall Warning");
+        assert_eq!(v["alerts"][0]["priority"], 1);
+        assert_eq!(v["alerts"][1]["time_note"], "ends in 6 h 00 min");
+        assert!(v["alerts"][2]["meaning"].as_str().unwrap().contains("slippery"));
+    }
+
+    #[test]
+    fn radar_tool_reports_nowcast_confidence_and_track() {
+        use crate::radar::{RadarView, Track};
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let view = RadarView::new(loc.latitude, loc.longitude, 2);
+        let an = RadarAnalysis {
+            view, frame_time: 1000, is_forecast: false, frame_count: 6, frame_span_min: 40,
+            coverage_pct: 10.0, max_level: 3, at_location_level: 0, nearest_km: Some(15.0),
+            nearest_bearing_deg: Some(250.0), motion_dir_deg: Some(45.0), motion_speed_kmh: Some(30.0),
+            precip_distance_km: Some(12.0), precip_eta_min: Some(24.0), track: Track::Likely,
+        };
+        let c = ctx(&loc, &w, &[], Some(&an));
+        let r = call(&c, "get_radar_summary", &json!({})).unwrap();
+        assert_eq!(r["nowcast"]["confidence"], "HIGH");
+        assert!(r["nowcast"]["score"].as_u64().unwrap() >= 70);
+        assert!(r["nowcast"]["track_summary"].as_str().unwrap().contains("ETA 24 min"));
+        assert!(r["nowcast"]["reasons"].as_array().unwrap().len() >= 3);
+    }
+
+    #[test]
+    fn changes_and_history_tools() {
+        use crate::ai::history::{History, Sample};
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let c = ctx(&loc, &w, &[], None);
+        let ch = call(&c, "get_refresh_changes", &json!({})).unwrap();
+        assert_eq!(ch["available"], false);
+        assert!(ch["text"].as_str().unwrap().contains("First refresh"));
+        let ht = call(&c, "get_history_trends", &json!({})).unwrap();
+        assert_eq!(ht["available"], false);
+
+        let mut h = History::default();
+        let t0 = w.now_unix() - 3600;
+        let mut s1 = Sample::from_weather(&w, t0);
+        s1.temp_c = -15.0;
+        let mut s2 = Sample::from_weather(&w, t0 + 3600);
+        s2.temp_c = -12.0;
+        h.record(&loc.key(), s1.clone());
+        h.record(&loc.key(), s2);
+        let c = ToolContext { history: Some(&h), previous: Some(&s1), ..ctx(&loc, &w, &[], None) };
+        let ch = call(&c, "get_refresh_changes", &json!({})).unwrap();
+        assert_eq!(ch["available"], true);
+        assert!(ch["text"].as_str().unwrap().contains("temperature +2.7°C"), "{}", ch["text"]);
+        let ht = call(&c, "get_history_trends", &json!({})).unwrap();
+        assert_eq!(ht["available"], true);
+        assert_eq!(ht["samples"], 2);
+        assert_eq!(ht["temp_trend"], "rising");
+        assert_eq!(ht["span_minutes"], 60);
+        assert!(ht["text"].as_str().unwrap().contains("temperature rising"));
     }
 }

@@ -8,9 +8,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::ai::history::Sample;
 use crate::ai::tools::{self, ToolContext};
+use crate::api::alerts::alert_meaning;
 use crate::crosscheck::CheckStatus;
-use crate::radar::level_label;
+use crate::radar::{level_label, nowcast_confidence};
 use crate::units::compass_word;
 use crate::wmo;
 
@@ -84,6 +86,10 @@ pub struct Briefing {
     pub headline: String,
     pub next12h: String,
     pub commute: String,
+    /// What changed since the last refresh (rule-based fact).
+    pub changes: String,
+    /// Trend over the cached refresh history (rule-based fact).
+    pub history: String,
     pub flags: Vec<Flag>,
     /// Radar hint. Filled after the model runs if the model leaves it empty.
     pub radar_hint: String,
@@ -475,7 +481,12 @@ pub fn flags(ctx: &ToolContext) -> Vec<Flag> {
             3 => FlagLevel::Watch,
             _ => FlagLevel::Info,
         };
-        let detail = if a.areas.is_empty() { a.headline.clone() } else { format!("{} — {}", a.headline, a.areas) };
+        let meaning = alert_meaning(a, units);
+        let detail = if a.areas.is_empty() {
+            format!("{} What it means: {}", a.headline, meaning)
+        } else {
+            format!("{} — {} What it means: {}", a.headline, a.areas, meaning)
+        };
         out.push(Flag { level, title: format!("{} alert ({})", a.event, a.source), detail });
     }
 
@@ -696,7 +707,7 @@ pub fn radar_hint(ctx: &ToolContext) -> String {
         "at_location" => {
             format!("Precipitation over {place} now ({})", level_label(at_level))
         }
-        "likely" | "possible" => {
+        "likely" | "likely_to_arrive" | "possible" => {
             let dist = r["distance_to_location_km"].as_f64().unwrap_or(0.0);
             let eta = r["eta_minutes"].as_f64().unwrap_or(0.0);
             let d = units.fmt_distance(dist);
@@ -705,7 +716,7 @@ pub fn radar_hint(ctx: &ToolContext) -> String {
             } else {
                 format!("An area of precipitation is {d} from {place}")
             };
-            let verb = if track == "likely" { "and is likely to arrive" } else { "and may arrive" };
+            let verb = if track == "likely" || track == "likely_to_arrive" { "and is likely to arrive" } else { "and may arrive" };
             match motion {
                 Some((dir, speed)) => format!("{core}, {}, {verb} {} ({}).", motion_phrase(dir, speed), eta_phrase(eta), level_label(max_level)),
                 None => format!("{core} {verb} {}.", eta_phrase(eta)),
@@ -735,7 +746,144 @@ pub fn radar_hint(ctx: &ToolContext) -> String {
         }
         s.push_str(" Check the loop for the trend.");
     }
+    if let Some(an) = ctx.radar {
+        let nc = nowcast_confidence(an);
+        s.push_str(&format!(
+            " Nowcast confidence {} ({}/100): {}.",
+            nc.label,
+            nc.score,
+            nc.reasons.join("; ")
+        ));
+    }
     s
+}
+
+/// Signed temperature delta in the user's units, e.g. "+2.0°C".
+fn fmt_temp_delta(ctx: &ToolContext, delta_c: f64) -> String {
+    let v = if ctx.units.temp_unit() == "°F" { delta_c * 9.0 / 5.0 } else { delta_c };
+    format!("{:+.1}{}", v, ctx.units.temp_unit())
+}
+
+fn fmt_wind_delta(ctx: &ToolContext, delta_kmh: f64) -> String {
+    format!("{:+.0} {}", ctx.units.wind_value(delta_kmh), ctx.units.wind_unit())
+}
+
+fn fmt_pressure_delta(ctx: &ToolContext, delta_hpa: f64) -> String {
+    if ctx.units.temp_unit() == "°F" {
+        format!("{:+.2} inHg", delta_hpa * 0.029_53)
+    } else {
+        format!("{:+.1} hPa", delta_hpa)
+    }
+}
+
+/// "What changed since last refresh": compares current conditions with the
+/// previous snapshot for this location (in-session or loaded from history).
+pub fn changes_text(ctx: &ToolContext) -> String {
+    let name = &ctx.location.name;
+    let Some(prev) = ctx.previous else {
+        return format!("First refresh for {name}: no earlier snapshot to compare yet.");
+    };
+    let cur = Sample::from_weather(ctx.weather, ctx.now_unix);
+    let units = ctx.units;
+    let mut parts: Vec<String> = Vec::new();
+    let d_temp = cur.temp_c - prev.temp_c;
+    if d_temp.abs() >= 0.5 {
+        parts.push(format!(
+            "temperature {} ({} → {})",
+            fmt_temp_delta(ctx, d_temp),
+            units.fmt_temp(prev.temp_c),
+            units.fmt_temp(cur.temp_c)
+        ));
+    }
+    let d_feels = cur.feels_c - prev.feels_c;
+    if d_feels.abs() >= 1.0 {
+        parts.push(format!(
+            "feels like {} (now {})",
+            fmt_temp_delta(ctx, d_feels),
+            units.fmt_temp(cur.feels_c)
+        ));
+    }
+    let d_wind = cur.wind_kmh - prev.wind_kmh;
+    if d_wind.abs() >= 3.0 {
+        parts.push(format!(
+            "wind {} (now {})",
+            fmt_wind_delta(ctx, d_wind),
+            units.fmt_wind(cur.wind_kmh)
+        ));
+    }
+    let d_press = cur.pressure_hpa - prev.pressure_hpa;
+    if d_press.abs() >= 0.8 {
+        parts.push(format!("pressure {}", fmt_pressure_delta(ctx, d_press)));
+    }
+    let d_precip = cur.precip_mm - prev.precip_mm;
+    if d_precip.abs() >= 0.2 {
+        parts.push(format!(
+            "precipitation {}{}",
+            if d_precip >= 0.0 { "+" } else { "-" },
+            units.fmt_precip(d_precip.abs())
+        ));
+    }
+    if cur.code != prev.code {
+        parts.push(format!(
+            "conditions {} → {}",
+            wmo::describe(prev.code),
+            wmo::describe(cur.code)
+        ));
+    }
+    let age = ctx.now_unix - prev.at_unix;
+    let when = if age > 0 {
+        format!(" ({} ago)", crate::crosscheck::age_text(age))
+    } else {
+        String::new()
+    };
+    if parts.is_empty() {
+        format!("No significant change since last refresh{when}.")
+    } else {
+        format!("Since last refresh{when}: {}.", parts.join("; "))
+    }
+}
+
+/// Trend over the cached refresh history for this location, when available.
+pub fn history_text(ctx: &ToolContext) -> String {
+    let key = ctx.location.key();
+    let Some(h) = ctx.history else {
+        return format!("History: no saved samples for {} yet.", ctx.location.name);
+    };
+    let saved = h.samples(&key).len();
+    let Some(t) = h.trend(&key) else {
+        return format!(
+            "History: {saved} sample(s) saved for {}; trends appear after at least two refreshes.",
+            ctx.location.name
+        );
+    };
+    let units = ctx.units;
+    let span = crate::crosscheck::age_text(t.span_min * 60);
+    let mut parts = vec![format!(
+        "temperature {} from {} to {} (low {}, high {})",
+        t.temp_trend,
+        units.fmt_temp(t.temp_start_c),
+        units.fmt_temp(t.temp_latest_c),
+        units.fmt_temp(t.temp_min_c),
+        units.fmt_temp(t.temp_max_c)
+    )];
+    if t.pressure_change_hpa.abs() >= 0.8 {
+        parts.push(format!(
+            "pressure {} ({})",
+            t.pressure_trend,
+            fmt_pressure_delta(ctx, t.pressure_change_hpa)
+        ));
+    }
+    if t.wind_change_kmh.abs() >= 3.0 {
+        parts.push(format!(
+            "wind {} (now {})",
+            fmt_wind_delta(ctx, t.wind_change_kmh),
+            units.fmt_wind(t.wind_latest_kmh)
+        ));
+    }
+    if t.precip_total_mm >= 0.2 {
+        parts.push(format!("precipitation {}", units.fmt_precip(t.precip_total_mm)));
+    }
+    format!("History ({} samples over {}): {}.", t.samples, span, parts.join("; "))
 }
 
 /// Lines describing the source cross-check for the briefing panel and the model digest.
@@ -755,9 +903,22 @@ pub fn crosscheck_lines(ctx: &ToolContext) -> Vec<String> {
         cc.disagree,
         cc.missing
     ));
+    if !cc.reasons.is_empty() {
+        out.push(format!("REASONS: {}", cc.reasons.join("; ")));
+    }
     out.push(format!("VERDICT: {} {}", cc.summary, cc.reason));
     for f in &cc.fields {
-        out.push(format!("[{}] {}: {}", f.status.tag(), f.field, f.note));
+        if f.status == CheckStatus::Disagree {
+            out.push(format!(
+                "[{}] {}: {} — why: {}",
+                f.status.tag(),
+                f.field,
+                f.note,
+                crate::crosscheck::explain_field(f)
+            ));
+        } else {
+            out.push(format!("[{}] {}: {}", f.status.tag(), f.field, f.note));
+        }
     }
     out
 }
@@ -777,6 +938,8 @@ pub fn build_rules_briefing(ctx: &ToolContext) -> Briefing {
         headline: headline(ctx),
         next12h: next_hours_text(ctx, 12),
         commute: commute_text(ctx),
+        changes: changes_text(ctx),
+        history: history_text(ctx),
         flags,
         radar_hint: hint,
         generated_at: ctx.now_unix,
@@ -801,7 +964,7 @@ mod tests {
     }
 
     fn ctx<'a>(loc: &'a SavedLocation, w: &'a WeatherData, alerts: &'a [Alert], radar: Option<&'a crate::radar::RadarAnalysis>) -> ToolContext<'a> {
-        ToolContext { location: loc, units: Units::for_location(UnitsSetting::Auto, loc), weather: w, alerts, alerts_note: None, radar, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix() }
+        ToolContext { location: loc, units: Units::for_location(UnitsSetting::Auto, loc), weather: w, alerts, alerts_note: None, radar, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix(), history: None, previous: None }
     }
 
     #[test]
@@ -834,7 +997,8 @@ mod tests {
         );
         let c = ToolContext { crosscheck: Some(&cc), ..ctx(&loc, &w, &[], None) };
         let b = build_rules_briefing(&c);
-        assert_eq!(b.crosscheck.len(), 2 + cc.fields.len());
+        assert_eq!(b.crosscheck.len(), 3 + cc.fields.len());
+        assert!(b.crosscheck[1].starts_with("REASONS:") && b.crosscheck[1].contains("beyond threshold"), "{:?}", b.crosscheck);
         assert!(b.crosscheck[0].contains("CONFIDENCE"), "{:?}", b.crosscheck);
         assert!(b.crosscheck[0].contains("ECCC·OFF"), "{:?}", b.crosscheck);
         assert!(b.crosscheck.iter().any(|l| l.starts_with("[DISAGREE] current temp")), "{:?}", b.crosscheck);
@@ -943,5 +1107,84 @@ mod tests {
         let c = ctx(&loc, &w, &[], None);
         let v = tools::call(&c, "compute_trends", &json!({"hours": 12})).unwrap();
         assert!(serde_json::from_str::<Value>(&v.to_string()).is_ok());
+    }
+
+    #[test]
+    fn changes_text_reports_deltas_and_first_refresh() {
+        use crate::ai::history::Sample;
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let base = ctx(&loc, &w, &[], None);
+        assert!(changes_text(&base).contains("First refresh for Winnipeg"), "{}", changes_text(&base));
+        let mut prev = Sample::from_weather(&w, w.now_unix() - 3600);
+        prev.temp_c -= 3.0;
+        prev.wind_kmh -= 8.0;
+        prev.pressure_hpa += 2.0;
+        prev.code = 3;
+        let c = ToolContext { previous: Some(&prev), ..ctx(&loc, &w, &[], None) };
+        let t = changes_text(&c);
+        assert!(t.starts_with("Since last refresh (1 h 00 min ago):"), "{t}");
+        assert!(t.contains("temperature +3.0°C"), "{t}");
+        assert!(t.contains("wind +8 km/h"), "{t}");
+        assert!(t.contains("pressure -2.0 hPa"), "{t}");
+        assert!(t.contains("conditions"), "{t}");
+        // Identical snapshot -> no significant change.
+        let same = Sample::from_weather(&w, w.now_unix() - 600);
+        let c_same = ToolContext { previous: Some(&same), ..ctx(&loc, &w, &[], None) };
+        assert!(changes_text(&c_same).contains("No significant change since last refresh"), "{}", changes_text(&c_same));
+    }
+
+    #[test]
+    fn history_text_detects_trends_over_cached_samples() {
+        use crate::ai::history::{History, Sample};
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        // Without history the text says there are no samples yet.
+        assert!(history_text(&ctx(&loc, &w, &[], None)).contains("no saved samples"));
+        let mut h = History::default();
+        let mut s1 = Sample::from_weather(&w, 1000);
+        s1.temp_c = -15.0;
+        s1.pressure_hpa = 1012.0;
+        let mut s2 = Sample::from_weather(&w, 1000 + 2 * 3600);
+        s2.temp_c = -11.0;
+        s2.pressure_hpa = 1008.0;
+        s2.wind_kmh = s1.wind_kmh + 9.0;
+        s2.precip_mm = 0.7;
+        h.record(&loc.key(), s1);
+        h.record(&loc.key(), s2);
+        let c = ToolContext { history: Some(&h), ..ctx(&loc, &w, &[], None) };
+        let t = history_text(&c);
+        assert!(t.contains("History (2 samples over 2 h 00 min)"), "{t}");
+        assert!(t.contains("temperature rising from -15°C to -11°C"), "{t}");
+        assert!(t.contains("pressure falling"), "{t}");
+        assert!(t.contains("wind +9 km/h"), "{t}");
+        assert!(t.contains("precipitation"), "{t}");
+    }
+
+    #[test]
+    fn radar_hint_states_nowcast_confidence_and_reasons() {
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let view = RadarView::new(loc.latitude, loc.longitude, 2);
+        let an = crate::radar::RadarAnalysis {
+            view,
+            frame_time: 0,
+            is_forecast: false,
+            frame_count: 6,
+            frame_span_min: 40,
+            coverage_pct: 10.0,
+            max_level: 3,
+            at_location_level: 0,
+            nearest_km: Some(15.0),
+            nearest_bearing_deg: Some(250.0),
+            motion_dir_deg: Some(45.0),
+            motion_speed_kmh: Some(30.0),
+            precip_distance_km: Some(12.0),
+            precip_eta_min: Some(24.0),
+            track: Track::Likely,
+        };
+        let c = ctx(&loc, &w, &[], Some(&an));
+        let h = radar_hint(&c);
+        assert!(h.contains("likely to arrive in about 24 min"), "{h}");
+        assert!(h.contains("Nowcast confidence HIGH"), "{h}");
+        assert!(h.contains("reasons") == false && h.contains("6 frames"), "{h}");
+        assert!(h.contains("track lines up"), "{h}");
     }
 }

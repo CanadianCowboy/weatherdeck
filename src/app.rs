@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 
 use crate::ai::tools::ToolContext;
+use crate::ai::history::{History, Sample};
 use crate::ai::{Briefing, Intelligence};
 use crate::api::alerts::{Alert, AlertsResult};
 use crate::api::open_meteo::{GeocodeResult, WeatherData};
@@ -226,6 +227,7 @@ pub enum Action {
     CopyText(String),
     PointForecast { lat: f64, lon: f64, loc: SavedLocation },
     DetectLocation,
+    SaveHistory,
 }
 
 #[derive(Debug)]
@@ -311,6 +313,10 @@ pub struct App {
     pub help_scroll: u16,
     /// Cached map underlay raster for the current view + style.
     pub map_cache: Option<MapCacheEntry>,
+    /// Refresh history across saved locations (for trends and change notes).
+    pub history: History,
+    /// Snapshot from the previous refresh of the active location.
+    pub previous_sample: Option<Sample>,
 }
 
 /// Cached map underlay for one view/style combination.
@@ -364,6 +370,8 @@ impl App {
             point: None,
             help_scroll: 0,
             map_cache: None,
+            history: History::default(),
+            previous_sample: None,
             config,
         };
         app.actions.push(Action::FetchData);
@@ -396,6 +404,8 @@ impl App {
             crosscheck: Some(&data.crosscheck),
             radar_source: self.radar.source,
             now_unix: data.weather.now_unix(),
+            history: Some(&self.history),
+            previous: self.previous_sample.as_ref(),
         })
     }
 
@@ -439,6 +449,7 @@ impl App {
         self.menu = None;
         self.dropdown = None;
         self.help_scroll = 0;
+        self.previous_sample = None;
         let loc = self.config.locations[idx].clone();
         self.radar = RadarState::new(
             RadarView::new(loc.latitude, loc.longitude, self.config.radar_zoom),
@@ -478,7 +489,7 @@ impl App {
                 return;
             }
         };
-        let now = crate::api::now_unix();
+        let now = crosscheck::reference_time(&chain.sources);
         let radar_check = self.radar.xcheck.clone();
         let cc = crosscheck::build_crosscheck(&chain.sources, radar_check.as_ref(), now);
         // Trust policy: crosscheck.preferred wins (official, unless stale and third-party fresh).
@@ -492,11 +503,23 @@ impl App {
         };
         let source = primary.source;
         let stale = primary.stale;
+        // Previous snapshot for "what changed": in-session data first, else cached history.
+        let baseline = self
+            .data
+            .as_ref()
+            .map(|d| Sample::from_weather(&d.weather, d.weather.now_unix()))
+            .or_else(|| self.history.last(&loc_key).cloned());
+        let fresh_sample = Sample::from_weather(&primary.data, now);
+        self.history.record(&loc_key, fresh_sample);
+        self.previous_sample = baseline;
+        self.actions.push(Action::SaveHistory);
         let empty_brief = Briefing {
             source: crate::ai::BriefSource::Rules,
             headline: String::new(),
             next12h: String::new(),
             commute: String::new(),
+            changes: String::new(),
+            history: String::new(),
             flags: Vec::new(),
             radar_hint: String::new(),
             generated_at: 0,
@@ -552,7 +575,9 @@ impl App {
     fn apply_alerts_result(&mut self, alerts: Result<(AlertsResult, bool), String>) {
         if let Some(d) = self.data.as_mut() {
             match alerts {
-                Ok((res, stale)) => {
+                Ok((mut res, stale)) => {
+                    let now = crate::api::now_unix();
+                    crate::api::alerts::sort_alerts_at(&mut res.alerts, now);
                     d.alerts = res.alerts;
                     d.alerts_note = res.note;
                     d.alerts_stale = stale;
@@ -629,7 +654,8 @@ impl App {
                 self.radar.xcheck = ready.xcheck.clone();
                 // Recompute the source cross-check with the radar coverage field included.
                 if let Some(d) = self.data.as_mut() {
-                    let cc = crosscheck::build_crosscheck(&d.all_sources, ready.xcheck.as_ref(), crate::api::now_unix());
+                    let now_ref = crosscheck::reference_time(&d.all_sources);
+                    let cc = crosscheck::build_crosscheck(&d.all_sources, ready.xcheck.as_ref(), now_ref);
                     d.crosscheck = cc;
                 }
                 // A model briefing already shown keeps its text but gets fresh cross-check lines.
@@ -1180,9 +1206,11 @@ impl App {
         let Some(d) = &self.data else { return String::new() };
         let b = &d.briefing;
         let mut s = format!(
-            "BRIEFING [{}]\nHEADLINE: {}\nNEXT 12H: {}\nCOMMUTE: {}\nRADAR: {}\n",
+            "BRIEFING [{}]\nHEADLINE: {}\nCHANGES: {}\nHISTORY: {}\nNEXT 12H: {}\nCOMMUTE: {}\nRADAR: {}\n",
             b.source.label(),
             b.headline,
+            b.changes,
+            b.history,
             b.next12h,
             b.commute,
             b.radar_hint
@@ -1490,7 +1518,8 @@ impl App {
         p.loading = false;
         match result {
             Ok(chain) if !chain.sources.is_empty() => {
-                let cc = crosscheck::build_crosscheck(&chain.sources, None, crate::api::now_unix());
+                let now_ref = crosscheck::reference_time(&chain.sources);
+                let cc = crosscheck::build_crosscheck(&chain.sources, None, now_ref);
                 let primary = cc
                     .preferred
                     .and_then(|pr| chain.sources.iter().find(|s| s.source.id == pr.id))

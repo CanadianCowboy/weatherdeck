@@ -1270,6 +1270,12 @@ fn draw_intel_full(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &m
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(b.headline.clone(), pal.bright_s())));
     lines.push(Line::from(""));
+    lines.push(Line::from(txt("WHAT CHANGED SINCE LAST REFRESH", pal.accent_s())));
+    lines.push(Line::from(Span::styled(b.changes.clone(), pal.base())));
+    lines.push(Line::from(""));
+    lines.push(Line::from(txt("HISTORY TREND", pal.accent_s())));
+    lines.push(Line::from(Span::styled(b.history.clone(), pal.base())));
+    lines.push(Line::from(""));
     lines.push(Line::from(txt("NEXT 12 HOURS", pal.accent_s())));
     lines.push(Line::from(Span::styled(b.next12h.clone(), pal.base())));
     lines.push(Line::from(""));
@@ -1347,9 +1353,13 @@ fn draw_alert_list(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &m
         .enumerate()
         .flat_map(|(i, a)| {
             let marker = if app.expanded_alerts.contains(&i) || app.selected_alert.unwrap_or(0) == i { "▼" } else { "▶" };
+            let when = {
+                let p = a.time_phrase(app.now_unix);
+                if p.is_empty() { format!("exp {}", truncate_chars(&a.expires, 16)) } else { p }
+            };
             vec![
-                (i, format!("{marker} [{}] {}", a.severity.to_uppercase(), a.event), true),
-                (i, format!("   {} · {} · exp {}", a.source, truncate_chars(&a.areas, 22), truncate_chars(&a.expires, 16)), false),
+                (i, format!("{marker} #{} [{}] {}", i + 1, a.severity.to_uppercase(), a.event), true),
+                (i, format!("   {} · {} · {}", a.source, truncate_chars(&a.areas, 22), when), false),
             ]
         })
         .collect();
@@ -1387,18 +1397,33 @@ fn draw_alert_detail(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: 
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let meaning = crate::api::alerts::alert_meaning(a, app.units());
+    let time_note = a.time_phrase(app.now_unix);
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(Span::styled(a.event.to_uppercase(), pal.warn_s())),
         Line::from(vec![
-            txt("SEVERITY ", pal.dim_s()),
+            txt("RANK ", pal.dim_s()),
+            txt(format!("#{}", idx + 1), pal.bright_s()),
+            txt("  SEVERITY ", pal.dim_s()),
             txt(a.severity.to_uppercase(), pal.bright_s()),
             txt("  SOURCE ", pal.dim_s()),
             txt(a.source.clone(), pal.accent_s()),
         ]),
         Line::from(vec![txt("AREAS ", pal.dim_s()), txt(a.areas.clone(), pal.base())]),
-        Line::from(vec![txt("EXPIRES ", pal.dim_s()), txt(a.expires.clone(), pal.base()), txt("  ENDS ", pal.dim_s()), txt(a.ends.clone(), pal.base())]),
-        Line::from(""),
+        Line::from(vec![
+            txt("EXPIRES ", pal.dim_s()),
+            txt(a.expires.clone(), pal.base()),
+            txt("  ENDS ", pal.dim_s()),
+            txt(a.ends.clone(), pal.base()),
+        ]),
     ];
+    if !time_note.is_empty() {
+        lines.push(Line::from(vec![txt("TIME ", pal.dim_s()), txt(time_note, pal.bright_s())]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(txt("WHAT IT MEANS FOR YOU", pal.accent_s())));
+    lines.push(Line::from(Span::styled(meaning.clone(), pal.bright_s())));
+    lines.push(Line::from(""));
     if !a.headline.is_empty() {
         lines.push(Line::from(Span::styled(a.headline.clone(), pal.bright_s())));
     }
@@ -1446,6 +1471,11 @@ fn draw_alert_accordion(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hit
             )),
         ));
         if expanded {
+            let meaning = crate::api::alerts::alert_meaning(a, app.units());
+            rows.push((i, Line::from(txt("   WHAT IT MEANS", pal.accent_s()))));
+            for chunk in wrap_text(&meaning, w.saturating_sub(4)) {
+                rows.push((i, Line::from(Span::styled(format!("    {chunk}"), pal.bright_s()))));
+            }
             for l in a.description.lines() {
                 for chunk in wrap_text(l.trim(), w.saturating_sub(4)) {
                     rows.push((i, Line::from(Span::styled(format!("    {chunk}"), pal.base()))));
@@ -1880,7 +1910,10 @@ use crate::config::{AnimSpeed, Config, MapSetting, RadarProduct, SavedLocation, 
     fn sample_weather() -> WeatherData {
         let raw: RawForecast =
             serde_json::from_str(include_str!("../../tests/fixtures/open_meteo_forecast.json")).unwrap();
-        parse_forecast(&raw, 12_345).unwrap()
+        let mut w = parse_forecast(&raw, 12_345).unwrap();
+        // Fixture stands in for freshly fetched data at its observation time.
+        w.fetched_at = w.now_unix();
+        w
     }
 
     fn sample_alert() -> Alert {
@@ -2918,5 +2951,45 @@ use crate::config::{AnimSpeed, Config, MapSetting, RadarProduct, SavedLocation, 
         assert_eq!(app.radar.index, 0);
         app.on_tick(1_001_000);
         assert_eq!(app.radar.index, 1);
+    }
+
+    #[test]
+    fn refresh_updates_changes_history_and_briefing_sections() {
+        let mut app = test_app(Tab::Dashboard, false);
+        let _ = app.take_actions();
+        let loc_key = app.active_location().key();
+        let seq = app.seq;
+        let mut w2 = sample_weather();
+        w2.current.temp_c += 3.0;
+        w2.current.wind_kmh += 8.0;
+        w2.current.time += chrono::Duration::hours(1);
+        w2.fetched_at = w2.now_unix();
+        let chain = ChainResult {
+            sources: vec![
+                ForecastSource { source: SourceId::EcccCitypage.info(), data: w2.clone(), stale: false },
+                ForecastSource { source: SourceId::OpenMeteo.info(), data: w2, stale: false },
+            ],
+            errors: vec![],
+        };
+        app.apply_refreshed(loc_key.clone(), seq, Ok(chain), Ok((AlertsResult { alerts: vec![sample_alert()], note: None }, false)));
+        assert!(app.previous_sample.is_some());
+        assert_eq!(app.history.samples(&loc_key).len(), 2);
+        let d = app.data.as_ref().unwrap();
+        assert!(d.briefing.changes.contains("Since last refresh"), "{}", d.briefing.changes);
+        assert!(d.briefing.changes.contains("temperature +3.0°C"), "{}", d.briefing.changes);
+        assert!(d.briefing.changes.contains("wind +8 km/h"), "{}", d.briefing.changes);
+        assert!(d.briefing.history.contains("History (2 samples over 1 h 00 min)"), "{}", d.briefing.history);
+        assert!(d.briefing.history.contains("temperature rising"), "{}", d.briefing.history);
+        assert!(app.take_actions().iter().any(|a| matches!(a, Action::SaveHistory)));
+        app.set_tab(Tab::Briefing);
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("WHAT CHANGED SINCE LAST REFRESH"), "{t}");
+        assert!(t.contains("HISTORY TREND"), "{t}");
+        // Alerts tab shows rank numbers and the plain-language meaning.
+        app.set_tab(Tab::Alerts);
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("#1 [SEVERE] Snowfall Warning"), "{t}");
+        assert!(t.contains("WHAT IT MEANS FOR YOU"), "{t}");
+        assert!(t.contains("slippery"), "{t}");
     }
 }

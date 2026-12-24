@@ -106,6 +106,8 @@ pub struct CrossCheck {
     pub preferred: Option<SourceInfo>,
     /// Why that source is preferred.
     pub reason: String,
+    /// Confidence reasons: what raised or lowered the score.
+    pub reasons: Vec<String>,
     /// One-line verdict.
     pub summary: String,
     pub single_source: bool,
@@ -305,17 +307,59 @@ pub fn compare_radar_coverage(official_pct: f64, third_pct: f64) -> RadarCheck {
     }
 }
 
-fn confidence_from(disagree: usize, missing: usize) -> (Confidence, u8) {
-    let raw = 100i32 - 25 * disagree as i32 - 5 * missing as i32;
+fn confidence_from(disagree: usize, missing: usize, penalties: i32) -> (Confidence, u8) {
+    let raw = 100i32 - 25 * disagree as i32 - 5 * missing as i32 - penalties;
     let score = raw.clamp(15, 100) as u8;
-    let conf = if disagree == 0 && missing <= 1 {
+    let conf = if disagree == 0 && missing <= 1 && penalties <= 5 {
         Confidence::High
-    } else if disagree <= 1 {
+    } else if disagree <= 1 && penalties <= 20 {
         Confidence::Medium
     } else {
         Confidence::Low
     };
     (conf, score)
+}
+
+/// Short human duration for ages and differences, e.g. "2 h 10 min".
+pub fn age_text(secs: i64) -> String {
+    let secs = secs.max(0);
+    let mins = secs / 60;
+    if mins < 60 {
+        format!("{mins} min")
+    } else if mins < 60 * 24 {
+        format!("{} h {:02} min", mins / 60, mins % 60)
+    } else {
+        format!("{} days", mins / (60 * 24))
+    }
+}
+
+/// Why a disagreeing field may differ, in plain language.
+pub fn explain_field(f: &FieldCheck) -> String {
+    let ov = f.official.map(|v| fmt_val(v, f.unit)).unwrap_or_else(|| "n/a".into());
+    let tv = f.third.map(|v| fmt_val(v, f.unit)).unwrap_or_else(|| "n/a".into());
+    let why = match f.field {
+        "current temp" => "the two models resolve the local air mass differently",
+        "feels like" => "different wind and humidity inputs change the apparent temperature",
+        "wind speed" => "station exposure and model grid resolution differ",
+        "wind direction" => "small pressure-pattern differences shift the wind",
+        "current precip" => "one source reports precipitation at the station and the other does not",
+        "next 12h mean temp" => "the models diverge on the temperature trend",
+        "next 12h rain" | "next 12h snow" => "the models disagree on precipitation amounts",
+        "next 12h precip chance" => "the models disagree on precipitation timing or chance",
+        "next 12h max gust" => "the models disagree on peak wind",
+        "radar coverage" => "the radar mosaics use different beams, coverage and smoothing",
+        _ => "the two sources differ beyond the threshold",
+    };
+    format!(
+        "{why} (official {ov} vs third {tv}, threshold {} {})",
+        f.threshold, f.unit
+    )
+}
+
+/// Reference time for freshness checks: the newest observation time among the
+/// sources that answered. Old observations are measured against the freshest.
+pub fn reference_time(sources: &[ForecastSource]) -> i64 {
+    sources.iter().map(|s| s.data.now_unix()).max().unwrap_or(0)
 }
 
 /// Compare two sources (official first). `radar_check` is appended as an extra field.
@@ -345,7 +389,50 @@ pub fn compare_forecasts(
     let agree = fields.iter().filter(|f| f.status == CheckStatus::Agree).count();
     let disagree = fields.iter().filter(|f| f.status == CheckStatus::Disagree).count();
     let missing = fields.iter().filter(|f| f.status == CheckStatus::Missing).count();
-    let (confidence, score) = confidence_from(disagree, missing);
+    let disagree_names: Vec<&str> = fields.iter().filter(|f| f.status == CheckStatus::Disagree).map(|f| f.field).collect();
+
+    // Confidence reasons: agreement, missing fields, stale caches and old observations.
+    let mut reasons: Vec<String> = Vec::new();
+    reasons.push(format!("{agree}/{} compared fields agree within thresholds", agree + disagree));
+    if disagree > 0 {
+        reasons.push(format!("{disagree} field(s) beyond threshold ({}): {}", disagree_names.join(", "), disagree * 25));
+    }
+    if missing > 0 {
+        reasons.push(format!("{missing} field(s) not reported by both sources (-{})", missing * 5));
+    }
+    let mut penalties: i32 = 0;
+    if official.stale {
+        penalties += 10;
+        reasons.push(format!("official source {} is cached/stale (-10)", official.source.name));
+    }
+    if third.stale {
+        penalties += 10;
+        reasons.push(format!("third-party source {} is cached/stale (-10)", third.source.name));
+    }
+    if now > 0 {
+        let off_obs_age = now - official.data.now_unix();
+        if off_obs_age > 2 * 3600 {
+            penalties += 10;
+            reasons.push(format!("official observation is {} old (-10)", age_text(off_obs_age)));
+        }
+        let third_obs_age = now - third.data.now_unix();
+        if third_obs_age > 2 * 3600 {
+            penalties += 10;
+            reasons.push(format!("third-party observation is {} old (-10)", age_text(third_obs_age)));
+        }
+        for (label, src) in [("official", &official.data), ("third-party", &third.data)] {
+            if src.fetched_at > 0 && now - src.fetched_at > 3600 {
+                penalties += 5;
+                reasons.push(format!("{label} data was fetched {} ago (-5)", age_text(now - src.fetched_at)));
+            }
+        }
+    }
+    let obs_gap_min = (third.data.current.time - official.data.current.time).num_minutes().abs();
+    if obs_gap_min > 90 {
+        penalties += 5;
+        reasons.push(format!("observation times differ by {} (official {} vs third {})", age_text(obs_gap_min * 60), official.data.current.time.format("%H:%M"), third.data.current.time.format("%H:%M")));
+    }
+    let (confidence, score) = confidence_from(disagree, missing, penalties);
 
     // Trust policy: official tier wins unless it is stale and the third party is fresh.
     let (preferred, reason) = if official.stale && !third.stale {
@@ -369,7 +456,6 @@ pub fn compare_forecasts(
         (Some(official.source), why)
     };
 
-    let disagree_names: Vec<&str> = fields.iter().filter(|f| f.status == CheckStatus::Disagree).map(|f| f.field).collect();
     let summary = if disagree == 0 {
         format!(
             "{} vs {}: {}/{} comparable fields agree, confidence {}.",
@@ -401,6 +487,7 @@ pub fn compare_forecasts(
         score,
         preferred,
         reason,
+        reasons,
         summary,
         single_source: false,
         computed_at: now,
@@ -440,6 +527,13 @@ pub fn build_crosscheck(sources: &[ForecastSource], radar_check: Option<&RadarCh
                 score,
                 preferred: Some(s.source),
                 reason: "only the official source answered; the third-party cross-check is unavailable".into(),
+                reasons: {
+                    let mut r = vec!["only the official source answered; no third-party comparison possible".to_string()];
+                    if disagree > 0 {
+                        r.push(format!("{disagree} radar coverage field(s) disagree"));
+                    }
+                    r
+                },
                 summary: format!("Single source: {} [OFFICIAL]. No third-party data to cross-check.", s.source.name),
                 single_source: true,
                 computed_at: now,
@@ -458,6 +552,7 @@ pub fn build_crosscheck(sources: &[ForecastSource], radar_check: Option<&RadarCh
                 score: 40,
                 preferred: Some(s.source),
                 reason: "official source unavailable; third-party is the only source".into(),
+                reasons: vec!["official source unavailable; only the third-party source answered".into()],
                 summary: format!("Single source: {} [THIRD-PARTY] only (official unavailable). Unverified.", s.source.name),
                 single_source: true,
                 computed_at: now,
@@ -474,6 +569,7 @@ pub fn build_crosscheck(sources: &[ForecastSource], radar_check: Option<&RadarCh
             score: 0,
             preferred: None,
             reason: "no source answered".into(),
+            reasons: vec!["no source answered".into()],
             summary: "No source available.".into(),
             single_source: true,
             computed_at: now,
@@ -723,5 +819,58 @@ mod tests {
         let rain = cc.fields.iter().find(|f| f.field == "next 12h rain").unwrap();
         assert_eq!(rain.status, CheckStatus::Disagree);
         assert!((rain.delta.unwrap() + 4.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn confidence_reasons_name_the_causes() {
+        let third = open_meteo();
+        let official = agreeing_official(&third);
+        let ok = compare_forecasts(&src(SourceId::EcccCitypage, official.clone(), false), &src(SourceId::OpenMeteo, third.clone(), false), None, 0);
+        assert_eq!(ok.confidence, Confidence::High);
+        assert!(ok.reasons.iter().any(|r| r.contains("10/10 compared fields agree")), "{:?}", ok.reasons);
+
+        // Disagreement reasons and plain-language explanations.
+        let mut off = official.clone();
+        off.current.wind_kmh = third.current.wind_kmh + 22.0;
+        off.current.feels_c = third.current.feels_c + 5.0;
+        let cc = compare_forecasts(&src(SourceId::EcccCitypage, off, false), &src(SourceId::OpenMeteo, third, false), None, 0);
+        assert_eq!(cc.disagree, 2);
+        assert!(cc.reasons.iter().any(|r| r.contains("beyond threshold") && r.contains("wind speed")), "{:?}", cc.reasons);
+        let wind = cc.fields.iter().find(|f| f.field == "wind speed").unwrap();
+        let ex = explain_field(wind);
+        assert!(ex.contains("station exposure"), "{ex}");
+        assert!(ex.contains("wind speed") == false);
+        assert!(ex.contains("official") && ex.contains("third"), "{ex}");
+    }
+
+    #[test]
+    fn stale_and_old_data_lower_confidence_with_reasons() {
+        let third = open_meteo();
+        let official = agreeing_official(&third);
+        // Agreeing fields, but the official cache is stale -> no longer HIGH.
+        let cc = compare_forecasts(&src(SourceId::EcccCitypage, official.clone(), true), &src(SourceId::OpenMeteo, third.clone(), false), None, 0);
+        assert_eq!(cc.disagree, 0);
+        assert_ne!(cc.confidence, Confidence::High);
+        assert!(cc.score < 100);
+        assert!(cc.reasons.iter().any(|r| r.contains("official source") && r.contains("stale")), "{:?}", cc.reasons);
+
+        // Out-of-date observations: official observed 3 hours before `now`.
+        let mut fresh_third = third.clone();
+        fresh_third.fetched_at = third.now_unix() + 3 * 3600;
+        let now = fresh_third.fetched_at;
+        let mut old_official = official.clone();
+        old_official.current.time -= chrono::Duration::hours(3);
+        old_official.fetched_at = now - 7200; // fetched 2 h ago
+        let cc = compare_forecasts(&src(SourceId::EcccCitypage, old_official, false), &src(SourceId::OpenMeteo, fresh_third, false), None, now);
+        assert!(cc.reasons.iter().any(|r| r.contains("observation is") && r.contains("old")), "{:?}", cc.reasons);
+        assert!(cc.reasons.iter().any(|r| r.contains("fetched")), "{:?}", cc.reasons);
+        assert_ne!(cc.confidence, Confidence::High);
+
+        // Observation times that differ between the sources are flagged.
+        let mut lagging = official;
+        lagging.current.time -= chrono::Duration::hours(2);
+        lagging.fetched_at = 0;
+        let cc = compare_forecasts(&src(SourceId::EcccCitypage, lagging, false), &src(SourceId::OpenMeteo, third, false), None, 0);
+        assert!(cc.reasons.iter().any(|r| r.contains("observation times differ")), "{:?}", cc.reasons);
     }
 }

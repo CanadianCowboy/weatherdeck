@@ -34,6 +34,8 @@ fn context<'a>(
         crosscheck: None,
         radar_source: None,
         now_unix: w.now_unix(),
+        history: None,
+        previous: None,
     }
 }
 
@@ -65,7 +67,8 @@ fn tool_registry_answers_every_documented_tool() {
     }];
     let ctx = context(&loc, &w, &alerts);
     let catalog = tools::catalog();
-    assert_eq!(catalog.as_array().unwrap().len(), 7);
+    assert_eq!(catalog.as_array().unwrap().len(), tools::TOOLS.len());
+    assert_eq!(tools::TOOLS.len(), 9);
     for spec in tools::TOOLS {
         let v = tools::call(&ctx, spec.name, &json!({})).unwrap_or_else(|e| panic!("{}: {e}", spec.name));
         assert!(v.is_object(), "{} did not return an object", spec.name);
@@ -74,6 +77,10 @@ fn tool_registry_answers_every_documented_tool() {
     assert_eq!(current["temp_c"], -12.3);
     let radar = tools::call(&ctx, "get_radar_summary", &json!({})).unwrap();
     assert_eq!(radar["available"], false);
+    let changes = tools::call(&ctx, "get_refresh_changes", &json!({})).unwrap();
+    assert!(changes["text"].as_str().unwrap().contains("First refresh"));
+    let hist = tools::call(&ctx, "get_history_trends", &json!({})).unwrap();
+    assert_eq!(hist["available"], false);
 }
 
 #[tokio::test]
@@ -86,6 +93,8 @@ async fn rules_briefing_without_model_and_with_failing_model() {
     assert_eq!(b.source, BriefSource::Rules);
     assert!(b.headline.contains("-12°C"), "{}", b.headline);
     assert!(b.next12h.contains("Temperatures"), "{}", b.next12h);
+    assert!(b.changes.contains("First refresh"), "{}", b.changes);
+    assert!(b.history.contains("History:"), "{}", b.history);
     assert!(b.note.is_none());
 
     let failing = Intelligence::with_backend(Some(Box::new(Canned(Err("offline".into())))));

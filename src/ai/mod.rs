@@ -9,6 +9,7 @@
 //! falls back to the rule-based briefing with a short note.
 
 pub mod backend;
+pub mod history;
 pub mod rules;
 pub mod tools;
 
@@ -16,6 +17,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub use backend::{ModelBackend, OpenAiBackend};
+pub use history::{History, Sample};
 pub use rules::{BriefSource, Briefing, Flag, FlagLevel};
 pub use tools::ToolContext;
 
@@ -27,6 +29,8 @@ const MAX_HEADLINE: usize = 200;
 const MAX_NEXT: usize = 900;
 const MAX_COMMUTE: usize = 400;
 const MAX_HINT: usize = 260;
+const MAX_CHANGES: usize = 320;
+const MAX_HISTORY: usize = 320;
 const MAX_FLAGS: usize = 6;
 
 pub const SYSTEM_PROMPT: &str = "You are the built-in analysis layer of a weather terminal app. \
@@ -36,6 +40,8 @@ Reply with one JSON object only, with these keys: \
 \"headline\" (one sentence on current conditions, under 140 characters), \
 \"next12h\" (what the next 12 hours look like here, 2-4 short sentences, mention temperature trend, precipitation timing and amounts, and wind if notable), \
 \"commute\" (travel guidance for the next commute window, 1-2 sentences), \
+\"changes\" (what changed since the last refresh, one short sentence using the CHANGES section; empty string when no earlier snapshot exists), \
+\"history\" (trend over cached refresh history, one short sentence using the HISTORY TREND section; empty string when there is no trend yet), \
 \"flags\" (array of objects {\"level\":\"info\"|\"watch\"|\"warning\",\"title\":\"short title\",\"detail\":\"one sentence\"}; only real hazards from the data; may be empty), \
 \"radar_hint\" (one or two sentences on radar precipitation and its motion toward the location; if radar data is unavailable, use an empty string). \
 If a SOURCE CROSS-CHECK section is present, state the confidence and trust decision in the headline or next12h when confidence is not HIGH or a field is flagged DISAGREE; never overrule the computed verdict.";
@@ -49,6 +55,10 @@ struct ModelBrief {
     next12h: String,
     #[serde(default)]
     commute: String,
+    #[serde(default)]
+    changes: String,
+    #[serde(default)]
+    history: String,
     #[serde(default)]
     flags: Vec<Flag>,
     #[serde(default)]
@@ -86,6 +96,8 @@ pub fn parse_model_briefing(text: &str, rules: &Briefing) -> Result<Briefing, St
     }
     let next12h = truncate(&m.next12h, MAX_NEXT);
     let commute = truncate(&m.commute, MAX_COMMUTE);
+    let changes = truncate(&m.changes, MAX_CHANGES);
+    let history = truncate(&m.history, MAX_HISTORY);
     let radar_hint = truncate(&m.radar_hint, MAX_HINT);
     let mut flags: Vec<Flag> = m
         .flags
@@ -103,6 +115,8 @@ pub fn parse_model_briefing(text: &str, rules: &Briefing) -> Result<Briefing, St
         headline,
         next12h: if next12h.is_empty() { rules.next12h.clone() } else { next12h },
         commute: if commute.is_empty() { rules.commute.clone() } else { commute },
+        changes: if changes.is_empty() { rules.changes.clone() } else { changes },
+        history: if history.is_empty() { rules.history.clone() } else { history },
         flags,
         radar_hint: if radar_hint.is_empty() { rules.radar_hint.clone() } else { radar_hint },
         generated_at: rules.generated_at,
@@ -135,6 +149,13 @@ pub fn build_digest(ctx: &ToolContext) -> String {
             cur["pressure_hpa"].as_f64().map(|p| units.fmt_pressure(p)).unwrap_or_else(|| "?".into()),
             cur["cloud_pct"].as_f64().map(|c| format!("{c:.0}%")).unwrap_or_else(|| "?".into()),
         ));
+    }
+
+    if let Ok(ch) = tools::call(ctx, "get_refresh_changes", &serde_json::json!({})) {
+        out.push_str(&format!("\nWHAT CHANGED SINCE LAST REFRESH (rules): {}\n", ch["text"].as_str().unwrap_or("")));
+    }
+    if let Ok(ht) = tools::call(ctx, "get_history_trends", &serde_json::json!({})) {
+        out.push_str(&format!("HISTORY TREND (cached, rules): {}\n", ht["text"].as_str().unwrap_or("")));
     }
 
     if let Ok(fc) = tools::call(ctx, "get_forecast", &serde_json::json!({"hours": 12, "days": 7})) {
@@ -203,13 +224,16 @@ pub fn build_digest(ctx: &ToolContext) -> String {
         out.push_str(&format!("\nALERTS: {count} active.\n"));
         for al in a["alerts"].as_array().into_iter().flatten() {
             out.push_str(&format!(
-                "  [{}] {} ({}) areas: {} expires {} | {}\n",
+                "  #{} [{}] {} ({}) areas: {} expires {} {} | {} | meaning: {}\n",
+                al["priority"],
                 al["source"].as_str().unwrap_or(""),
                 al["event"].as_str().unwrap_or(""),
                 al["severity"].as_str().unwrap_or(""),
                 al["areas"].as_str().unwrap_or(""),
                 al["expires"].as_str().unwrap_or(""),
+                al["time_note"].as_str().unwrap_or(""),
                 al["headline"].as_str().unwrap_or(""),
+                al["meaning"].as_str().unwrap_or(""),
             ));
         }
         if let Some(note) = a["note"].as_str() {
@@ -221,7 +245,7 @@ pub fn build_digest(ctx: &ToolContext) -> String {
     if let Ok(r) = tools::call(ctx, "get_radar_summary", &serde_json::json!({})) {
         if r["available"] == Value::Bool(true) {
             out.push_str(&format!(
-                "RADAR DATA: coverage {}% of view, max intensity {}; at location {}; nearest echo {} {}; motion {} at {}; track {}; eta {} min.\n",
+                "RADAR DATA: coverage {}% of view, max intensity {}; at location {}; nearest echo {} {}; motion {} at {}; track {}; eta {} min.\nNOWCAST (rules): {} | confidence {} ({}/100); reasons: {}.\n",
                 r["coverage_pct"], r["max_intensity"], r["at_location_intensity"],
                 r["nearest_precip_km"].as_f64().map(|k| units.fmt_distance(k)).unwrap_or_else(|| "n/a".into()),
                 r["nearest_precip_dir"].as_str().unwrap_or(""),
@@ -229,6 +253,10 @@ pub fn build_digest(ctx: &ToolContext) -> String {
                 r["motion_speed_kmh"].as_f64().map(|s| units.fmt_wind(s)).unwrap_or_else(|| "n/a".into()),
                 r["track"].as_str().unwrap_or("none"),
                 r["eta_minutes"].as_f64().map(|m| format!("{m:.0}")).unwrap_or_else(|| "n/a".into()),
+                r["nowcast"]["track_summary"].as_str().unwrap_or(""),
+                r["nowcast"]["confidence"].as_str().unwrap_or("n/a"),
+                r["nowcast"]["score"],
+                r["nowcast"]["reasons"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("; ")).unwrap_or_default(),
             ));
         }
     }
@@ -243,13 +271,30 @@ pub fn build_digest(ctx: &ToolContext) -> String {
                 if cc["preferred_source"]["is_official"] == Value::Bool(true) { " (official)" } else { " (third-party)" },
                 cc["reason"].as_str().unwrap_or(""),
             ));
+            for rsn in cc["reasons"].as_array().into_iter().flatten() {
+                out.push_str(&format!("  reason: {}\n", rsn.as_str().unwrap_or("")));
+            }
             for f in cc["fields"].as_array().into_iter().flatten() {
-                out.push_str(&format!("  [{}] {}: {}\n", f["status"].as_str().unwrap_or(""), f["field"].as_str().unwrap_or(""), f["note"].as_str().unwrap_or("")));
+                out.push_str(&format!(
+                    "  [{}] {}: {} {}\n",
+                    f["status"].as_str().unwrap_or(""),
+                    f["field"].as_str().unwrap_or(""),
+                    f["note"].as_str().unwrap_or(""),
+                    f["explanation"].as_str().unwrap_or("")
+                ));
             }
         }
     }
 
-    out.push_str(&format!("\nRULE-BASED DRAFT (for reference, improve wording but keep facts):\nHeadline: {}\nNext 12h: {}\nCommute: {}\n", rules::headline(ctx), rules::next_hours_text(ctx, 12), rules::commute_text(ctx)));
+    out.push_str(&format!(
+        "\nRULE-BASED DRAFT (for reference, improve wording but keep facts):\nHeadline: {}\nNext 12h: {}\nCommute: {}\nChanges: {}\nHistory: {}\nRadar: {}\n",
+        rules::headline(ctx),
+        rules::next_hours_text(ctx, 12),
+        rules::commute_text(ctx),
+        rules::changes_text(ctx),
+        rules::history_text(ctx),
+        rules::radar_hint(ctx)
+    ));
     let _ = wmo::describe(0);
     out
 }
@@ -341,7 +386,7 @@ mod tests {
     #[tokio::test]
     async fn rules_only_when_no_model() {
         let (w, loc) = (weather(), SavedLocation::winnipeg());
-        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix() };
+        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix(), history: None, previous: None };
         let intel = Intelligence::with_backend(None);
         assert!(!intel.has_model());
         let b = intel.brief(&ctx).await;
@@ -352,7 +397,7 @@ mod tests {
     #[tokio::test]
     async fn model_reply_is_used_and_parsed() {
         let (w, loc) = (weather(), SavedLocation::winnipeg());
-        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix() };
+        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix(), history: None, previous: None };
         let reply = Ok("```json\n{\"headline\":\"Cold and clear now.\",\"next12h\":\"It stays cold. Light snow tomorrow morning.\",\"commute\":\"Morning commute: dry roads, bundle up.\",\"flags\":[{\"level\":\"watch\",\"title\":\"Wind chill\",\"detail\":\"Feels like -30.\"}],\"radar_hint\":\"\"}\n```".to_string());
         let intel = Intelligence::with_backend(Some(Box::new(FakeModel { reply })));
         let b = intel.brief(&ctx).await;
@@ -368,7 +413,7 @@ mod tests {
     #[tokio::test]
     async fn model_failure_falls_back_to_rules_with_note() {
         let (w, loc) = (weather(), SavedLocation::winnipeg());
-        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix() };
+        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix(), history: None, previous: None };
         let intel = Intelligence::with_backend(Some(Box::new(FakeModel { reply: Err("connection refused".into()) })));
         let b = intel.brief(&ctx).await;
         assert_eq!(b.source, BriefSource::Rules);
@@ -379,7 +424,7 @@ mod tests {
     #[tokio::test]
     async fn bad_model_json_falls_back_to_rules() {
         let (w, loc) = (weather(), SavedLocation::winnipeg());
-        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix() };
+        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix(), history: None, previous: None };
         let intel = Intelligence::with_backend(Some(Box::new(FakeModel { reply: Ok("Sorry, I cannot help with that.".into()) })));
         let b = intel.brief(&ctx).await;
         assert_eq!(b.source, BriefSource::Rules);
@@ -389,9 +434,9 @@ mod tests {
     #[test]
     fn digest_contains_tool_sections() {
         let (w, loc) = (weather(), SavedLocation::winnipeg());
-        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix() };
+        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix(), history: None, previous: None };
         let d = build_digest(&ctx);
-        for section in ["CURRENT", "HOURLY", "DAILY", "TRENDS", "ALERTS", "RADAR HINT", "RULE-BASED DRAFT"] {
+        for section in ["CURRENT", "WHAT CHANGED SINCE LAST REFRESH", "HISTORY TREND", "HOURLY", "DAILY", "TRENDS", "ALERTS", "RADAR HINT", "RULE-BASED DRAFT"] {
             assert!(d.contains(section), "digest missing {section}");
         }
         assert!(d.contains("Winnipeg, Manitoba"));
@@ -406,6 +451,8 @@ mod tests {
             headline: "h".into(),
             next12h: "n".into(),
             commute: "c".into(),
+            changes: "ch".into(),
+            history: "hi".into(),
             flags: vec![Flag { level: FlagLevel::Info, title: "t".into(), detail: "d".into() }],
             radar_hint: "r".into(),
             generated_at: 0,
@@ -419,5 +466,18 @@ mod tests {
         assert!(b.next12h.chars().count() <= MAX_NEXT);
         assert_eq!(b.flags.len(), 1); // rules flags kept when model gives none
         assert!(parse_model_briefing("{\"next12h\":\"x\"}", &base).is_err()); // no headline
+    }
+
+    #[tokio::test]
+    async fn model_changes_and_history_optional_with_rule_fallback() {
+        let (w, loc) = (weather(), SavedLocation::winnipeg());
+        let ctx = ToolContext { location: &loc, units: Units::for_location(UnitsSetting::Auto, &loc), weather: &w, alerts: &[], alerts_note: None, radar: None, source: None, crosscheck: None, radar_source: None, now_unix: w.now_unix(), history: None, previous: None };
+        let intel = Intelligence::with_backend(Some(Box::new(FakeModel {
+            reply: Ok("{\"headline\":\"Cold now.\",\"changes\":\"It got colder since the last refresh.\",\"history\":\"\"}".into()),
+        })));
+        let b = intel.brief(&ctx).await;
+        assert_eq!(b.changes, "It got colder since the last refresh.");
+        assert_eq!(b.history, rules::history_text(&ctx));
+        assert_eq!(b.headline, "Cold now.");
     }
 }

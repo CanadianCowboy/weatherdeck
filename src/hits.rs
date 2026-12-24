@@ -4,6 +4,7 @@
 use ratatui::layout::{Position, Rect};
 
 use crate::app::Tab;
+use crate::dropdown::DropdownKind;
 
 /// Logical panel identity used for right-click context menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,10 @@ pub enum HitTarget {
     MenuItem(usize),
     /// Point forecast popup box.
     PointPopup,
+    /// A dropdown control on the controls strip.
+    Dropdown(DropdownKind),
+    /// An entry of an open dropdown.
+    DropdownItem(DropdownKind, usize),
 }
 
 /// Geometry of the radar grid window shown on screen (the 96x26 grid is

@@ -13,6 +13,7 @@ use crate::api::alerts::{Alert, AlertsResult};
 use crate::api::open_meteo::{GeocodeResult, WeatherData};
 use crate::config::{Config, SavedLocation, ThemeSetting};
 use crate::crosscheck::{self, CrossCheck, RadarCheck};
+use crate::dropdown::{self, Dropdown, DropdownKind};
 use crate::hits::{HitMap, HitTarget, PanelKind};
 use crate::locate::{self, Detection};
 use crate::radar::{self, RadarAnalysis, RadarView, SampledFrame, GRID_COLS, GRID_ROWS};
@@ -167,6 +168,7 @@ pub enum MenuAction {
     AddLocation,
     OpenLocations,
     DetectLocation,
+    OpenDropdown(DropdownKind),
     OpenAlert(usize),
     ToggleAlert(usize),
     ExpandAllAlerts(bool),
@@ -300,6 +302,8 @@ pub struct App {
     pub selected_alert: Option<usize>,
     pub expanded_alerts: Vec<usize>,
     pub menu: Option<ContextMenu>,
+    /// Open dropdown menu (controls strip), if any.
+    pub dropdown: Option<Dropdown>,
     /// Pinned radar point (lat, lon).
     pub radar_pin: Option<(f64, f64)>,
     pub drag: Option<DragState>,
@@ -354,6 +358,7 @@ impl App {
             selected_alert: None,
             expanded_alerts: Vec::new(),
             menu: None,
+            dropdown: None,
             radar_pin: None,
             drag: None,
             point: None,
@@ -432,6 +437,7 @@ impl App {
         self.radar_pin = None;
         self.point = None;
         self.menu = None;
+        self.dropdown = None;
         self.help_scroll = 0;
         let loc = self.config.locations[idx].clone();
         self.radar = RadarState::new(
@@ -719,7 +725,7 @@ impl App {
             && self.radar.frames.len() > 1
         {
             self.anim_accum_ms += 250;
-            if self.anim_accum_ms >= 450 {
+            if self.anim_accum_ms >= self.config.anim_speed.frame_ms() {
                 self.anim_accum_ms = 0;
                 self.radar.index = (self.radar.index + 1) % self.radar.frames.len();
             }
@@ -752,6 +758,10 @@ impl App {
         }
         if self.menu.is_some() {
             self.key_menu(key);
+            return;
+        }
+        if self.dropdown.is_some() {
+            self.key_dropdown(key);
             return;
         }
         if self.mode == InputMode::Normal && self.point.is_some() && key.code == KeyCode::Esc {
@@ -799,6 +809,11 @@ impl App {
             KeyCode::Char('d') => {
                 self.status = "Detecting location…".into();
                 self.actions.push(Action::DetectLocation);
+            }
+            KeyCode::Char(c) if DropdownKind::for_key(c).is_some() => {
+                if let Some(kind) = DropdownKind::for_key(c) {
+                    self.open_dropdown(kind);
+                }
             }
             _ => match self.tab {
                 Tab::Dashboard => match key.code {
@@ -1298,6 +1313,120 @@ impl App {
         }
     }
 
+    /// Open a dropdown for one control, anchored under that control if the
+    /// last frame drew it.
+    pub fn open_dropdown(&mut self, kind: DropdownKind) {
+        let selected = dropdown::current_index(kind, &self.config, self.loc_index, &self.radar.view);
+        let (x, y) = self
+            .hits
+            .rect_of(&HitTarget::Dropdown(kind))
+            .map(|r| (r.x, r.y + r.height.saturating_sub(1)))
+            .unwrap_or((6, 8));
+        self.menu = None;
+        self.dropdown = Some(Dropdown { kind, selected, x, y });
+    }
+
+    fn key_dropdown(&mut self, key: KeyEvent) {
+        let Some(dd) = self.dropdown.as_ref() else { return };
+        let kind = dd.kind;
+        let len = dropdown::items(kind, &self.config, self.loc_index, &self.radar.view).len();
+        let last = len.saturating_sub(1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Tab => self.dropdown = None,
+            KeyCode::Char('q') => {
+                self.dropdown = None;
+                self.quit = true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(d) = self.dropdown.as_mut() { d.selected = d.selected.saturating_sub(1); }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(d) = self.dropdown.as_mut() { d.selected = (d.selected + 1).min(last); }
+            }
+            KeyCode::Home => {
+                if let Some(d) = self.dropdown.as_mut() { d.selected = 0; }
+            }
+            KeyCode::End => {
+                if let Some(d) = self.dropdown.as_mut() { d.selected = last; }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let sel = self.dropdown.as_ref().map(|d| d.selected).unwrap_or(0);
+                self.apply_dropdown(kind, sel);
+            }
+            KeyCode::Char(c) if DropdownKind::for_key(c) == Some(kind) => self.dropdown = None,
+            KeyCode::Char(c) if DropdownKind::for_key(c).is_some() => {
+                if let Some(next) = DropdownKind::for_key(c) { self.open_dropdown(next); }
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply the entry at `index` of a dropdown and close it.
+    pub fn apply_dropdown(&mut self, kind: DropdownKind, index: usize) {
+        self.dropdown = None;
+        let n = dropdown::items(kind, &self.config, self.loc_index, &self.radar.view).len();
+        if index >= n {
+            return;
+        }
+        match kind {
+            DropdownKind::Station => {
+                let saved = self.config.locations.len();
+                if index < saved {
+                    self.set_location(index);
+                    let label = self.active_location().label();
+                    self.status = format!("Location: {label}");
+                } else if index == saved {
+                    self.start_add_location();
+                } else {
+                    self.status = "Detecting location…".into();
+                    self.actions.push(Action::DetectLocation);
+                }
+            }
+            DropdownKind::Units => {
+                self.config.units = dropdown::unit_at(index);
+                let u = self.units();
+                self.status = format!("Units: {} / {}", u.temp_unit(), u.wind_unit());
+                self.actions.push(Action::SaveConfig);
+            }
+            DropdownKind::Theme => {
+                self.config.theme = dropdown::theme_at(index);
+                self.status = format!("Theme: {:?}", self.config.theme);
+                self.actions.push(Action::SaveConfig);
+            }
+            DropdownKind::Map => {
+                self.config.map = dropdown::map_at(index);
+                self.status = format!("Map underlay: {}", self.config.map.label());
+                self.actions.push(Action::SaveConfig);
+            }
+            DropdownKind::Product => {
+                self.config.radar_product = dropdown::product_at(index);
+                self.status = format!("Radar layer: {}", self.config.radar_product.label());
+                self.actions.push(Action::SaveConfig);
+                self.invalidate_radar();
+            }
+            DropdownKind::Range => {
+                let z = dropdown::range_zoom_at(index);
+                self.config.radar_zoom = z;
+                self.radar.view.zoom = z;
+                self.status = format!("Radar range: {}", self.radar.view.span_label(GRID_COLS));
+                self.actions.push(Action::SaveConfig);
+                self.invalidate_radar();
+            }
+            DropdownKind::Speed => {
+                self.config.anim_speed = dropdown::speed_at(index);
+                self.status = format!("Animation speed: {}", self.config.anim_speed.label());
+                self.actions.push(Action::SaveConfig);
+            }
+        }
+    }
+
+    fn start_add_location(&mut self) {
+        self.mode = InputMode::AddLocation;
+        self.add_query.clear();
+        self.add_busy = false;
+        self.status = "Type a place name and press Enter (Esc cancels)".into();
+    }
+
     fn key_menu(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => self.menu = None,
@@ -1425,6 +1554,10 @@ impl App {
                 push("Recenter on location", MenuAction::Recenter);
                 push("Zoom in", MenuAction::ZoomIn);
                 push("Zoom out", MenuAction::ZoomOut);
+                push("Radar layer…", MenuAction::OpenDropdown(DropdownKind::Product));
+                push("Radar range…", MenuAction::OpenDropdown(DropdownKind::Range));
+                push("Map style…", MenuAction::OpenDropdown(DropdownKind::Map));
+                push("Animation speed…", MenuAction::OpenDropdown(DropdownKind::Speed));
                 return ("RADAR INFO".into(), items);
             }
             HitTarget::Hour(i) => {
@@ -1515,6 +1648,10 @@ impl App {
                 push("Toggle radar sweep", MenuAction::ToggleSweep);
                 push("Toggle radar loop", MenuAction::ToggleLoop);
                 push("Help", MenuAction::Tab(Tab::Help));
+                push("Pick location…", MenuAction::OpenDropdown(DropdownKind::Station));
+                push("Units…", MenuAction::OpenDropdown(DropdownKind::Units));
+                push("Theme…", MenuAction::OpenDropdown(DropdownKind::Theme));
+                push("Map style…", MenuAction::OpenDropdown(DropdownKind::Map));
                 return ("CONSOLE".into(), items);
             }
             HitTarget::LocationRow(i) => {
@@ -1532,6 +1669,8 @@ impl App {
                 push("Remove current location", MenuAction::RemoveLocation(i));
                 push("Add location…", MenuAction::AddLocation);
                 push("Detect location (auto)", MenuAction::DetectLocation);
+                push("Units…", MenuAction::OpenDropdown(DropdownKind::Units));
+                push("Theme…", MenuAction::OpenDropdown(DropdownKind::Theme));
                 return ("LOCATIONS".into(), items);
             }
             HitTarget::Panel(PanelKind::Status) => {
@@ -1554,7 +1693,10 @@ impl App {
                 push("Close popup", MenuAction::ClosePopup);
                 return ("POINT FORECAST".into(), items);
             }
-            HitTarget::MenuItem(_) | HitTarget::Panel(PanelKind::General) => {
+            HitTarget::MenuItem(_)
+            | HitTarget::Panel(PanelKind::General)
+            | HitTarget::Dropdown(_)
+            | HitTarget::DropdownItem(_, _) => {
                 push("Refresh data", MenuAction::Refresh);
                 push("Refresh radar", MenuAction::RefreshRadar);
                 push("Locations…", MenuAction::OpenLocations);
@@ -1600,6 +1742,7 @@ impl App {
     }
 
     fn open_menu(&mut self, x: u16, y: u16, target: HitTarget) {
+        self.dropdown = None;
         let (title, items) = self.build_menu(&target);
         if items.is_empty() {
             return;
@@ -1695,12 +1838,8 @@ impl App {
                 self.status = "Rename location: type a new name, Enter saves, Esc cancels".into();
             }
             MenuAction::RemoveLocation(i) => self.remove_location(i),
-            MenuAction::AddLocation => {
-                self.mode = InputMode::AddLocation;
-                self.add_query.clear();
-                self.add_busy = false;
-                self.status = "Type a place name and press Enter (Esc cancels)".into();
-            }
+            MenuAction::AddLocation => self.start_add_location(),
+            MenuAction::OpenDropdown(kind) => self.open_dropdown(kind),
             MenuAction::OpenLocations => {
                 self.mode = InputMode::LocationPicker;
                 self.picker_index = self.loc_index;
@@ -1783,6 +1922,7 @@ impl App {
                 self.mode = InputMode::LocationPicker;
                 self.picker_index = self.loc_index;
             }
+            HitTarget::Dropdown(kind) => self.open_dropdown(kind),
             _ => {}
         }
     }
@@ -1808,6 +1948,13 @@ impl App {
                         menu.selected = i.min(menu.items.len().saturating_sub(1));
                     }
                 }
+                if let Some(HitTarget::DropdownItem(kind, i)) = self.hover.clone() {
+                    if let Some(dd) = self.dropdown.as_mut() {
+                        if dd.kind == kind {
+                            dd.selected = i;
+                        }
+                    }
+                }
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.menu.is_some() {
@@ -1817,6 +1964,18 @@ impl App {
                         }
                     } else {
                         self.menu = None;
+                    }
+                    return;
+                }
+                if self.dropdown.is_some() {
+                    match self.hits.hit(x, y) {
+                        Some(HitTarget::DropdownItem(kind, i)) => self.apply_dropdown(kind, i),
+                        Some(HitTarget::Dropdown(kind))
+                            if self.dropdown.as_ref().is_some_and(|d| d.kind == kind) =>
+                        {
+                            self.dropdown = None;
+                        }
+                        _ => self.dropdown = None,
                     }
                     return;
                 }
@@ -1840,8 +1999,15 @@ impl App {
                 self.click_target(x, y);
             }
             MouseEventKind::Down(MouseButton::Right) => {
+                if self.dropdown.is_some() {
+                    self.dropdown = None;
+                }
                 if self.point.is_some() {
                     self.point = None;
+                    return;
+                }
+                if let Some(HitTarget::Dropdown(kind)) = self.hits.hit(x, y) {
+                    self.open_dropdown(kind);
                     return;
                 }
                 if let Some(target) = self.hits.hit(x, y) {
@@ -1856,7 +2022,11 @@ impl App {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.mode != InputMode::Normal || self.menu.is_some() || self.point.is_some() {
+                if self.mode != InputMode::Normal
+                    || self.menu.is_some()
+                    || self.point.is_some()
+                    || self.dropdown.is_some()
+                {
                     return;
                 }
                 let Some(drag) = self.drag.as_mut() else { return };

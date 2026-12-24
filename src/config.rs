@@ -179,7 +179,7 @@ impl SavedLocation {
             latitude: 49.8951,
             longitude: -97.1384,
             timezone: "America/Winnipeg".into(),
-            home: false,
+            home: true,
         }
     }
 }

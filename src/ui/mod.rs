@@ -15,6 +15,7 @@ use crate::ai::rules::FlagLevel;
 use crate::ai::BriefSource;
 use crate::app::{App, InputMode, LoadState, Tab};
 use crate::crosscheck::Confidence;
+use crate::dropdown::{self, DropdownKind};
 use crate::hits::{HitMap, HitTarget, PanelKind, RadarGeom};
 use crate::radar::{self, level_label, Track, GRID_COLS, GRID_ROWS};
 use crate::tactical;
@@ -193,9 +194,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     let wide_header = area.width >= 100;
     let header_h: u16 = if wide_header { 4 } else { 5 };
+    let controls_h: u16 = if area.height >= 12 { 1 } else { 0 };
     let chunks = Layout::vertical([
         Constraint::Length(header_h),
         Constraint::Length(1),
+        Constraint::Length(controls_h),
         Constraint::Min(1),
         Constraint::Length(1),
     ])
@@ -203,17 +206,20 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     draw_header(f, app, chunks[0], &pal, &mut hits);
     draw_banner(f, app, chunks[1], &pal, &mut hits);
+    if controls_h > 0 {
+        draw_controls(f, app, chunks[2], &pal, &mut hits);
+    }
     if app.tab == Tab::Radar {
         app.ensure_map_layer();
     }
     match app.tab {
-        Tab::Dashboard => draw_dashboard(f, app, chunks[2], &pal, &mut hits),
-        Tab::Radar => geom = draw_radar(f, app, chunks[2], &pal, &mut hits),
-        Tab::Briefing => draw_briefing(f, app, chunks[2], &pal, &mut hits),
-        Tab::Alerts => draw_alerts(f, app, chunks[2], &pal, &mut hits),
-        Tab::Help => draw_help(f, app, chunks[2], &pal, &mut hits),
+        Tab::Dashboard => draw_dashboard(f, app, chunks[3], &pal, &mut hits),
+        Tab::Radar => geom = draw_radar(f, app, chunks[3], &pal, &mut hits),
+        Tab::Briefing => draw_briefing(f, app, chunks[3], &pal, &mut hits),
+        Tab::Alerts => draw_alerts(f, app, chunks[3], &pal, &mut hits),
+        Tab::Help => draw_help(f, app, chunks[3], &pal, &mut hits),
     }
-    draw_footer(f, app, chunks[3], &pal, &mut hits);
+    draw_footer(f, app, chunks[4], &pal, &mut hits);
 
     // Overlays: location picker / input box, point forecast popup, context menu (last = topmost).
     match app.mode {
@@ -223,6 +229,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if app.point.is_some() {
         draw_point(f, app, area, &pal, &mut hits);
+    }
+    if app.dropdown.is_some() && app.mode == InputMode::Normal {
+        draw_dropdown(f, app, area, &pal, &mut hits);
     }
     if app.menu.is_some() {
         draw_menu(f, app, area, &pal, &mut hits);
@@ -394,8 +403,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut H
     }
     hits.add(area, HitTarget::Panel(PanelKind::Status));
     let hints = match app.tab {
-        Tab::Dashboard => "1-5/TAB sections · L locations · ↑↓ hourly · R refresh · T theme · Q quit · MOUSE L-click · R-click menu · wheel",
-        Tab::Radar => "1-5/TAB sections · click pin · drag pan · wheel zoom · R-click menu · SPACE loop · , . frames · +/- zoom · C center · Q quit",
+        Tab::Dashboard => "1-5/TAB · L locations · S U M Y G F E pickers · ↑↓ hourly · R refresh · T theme · Q quit · R-click menu",
+        Tab::Radar => "1-5/TAB · S U M Y G F E pickers · click pin · drag pan · wheel zoom · SPACE loop · , . frames · +/- zoom · C center · Q quit",
         Tab::Briefing => "1-5/TAB sections · ↑↓/wheel scroll · R-click copy · R refresh · L locations · Q quit",
         Tab::Alerts => "1-5/TAB sections · Enter expand · ↑↓/wheel scroll · R-click menu · R refresh · L locations · Q quit",
         Tab::Help => "1-5/TAB sections · ↑↓/wheel scroll · R refresh · L locations · Q quit",
@@ -1513,7 +1522,9 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut Hit
     };
     head(&mut lines, "KEYS");
     body(&mut lines, "  1-5 / Tab / Shift-Tab   switch sections (DASH, RADAR, INTEL, ALERT, HELP)");
-    body(&mut lines, "  r refresh · l locations · n / p next / prev location · t theme (amber/green) · q / Ctrl-C quit");
+    body(&mut lines, "  r refresh · l locations · s location picker · n / p next / prev location · t theme · q / Ctrl-C quit");
+    body(&mut lines, "  Pickers (open with key or click, ↑↓ Enter, Esc closes): s location · u units · m map · y radar layer");
+    body(&mut lines, "  g radar range · f animation speed · e theme · d auto-detect location");
     body(&mut lines, "  Dashboard: ↑↓ or wheel scroll hourly · ←→ select hour");
     body(&mut lines, "  Radar: arrows / hjkl pan · +/- zoom · space play/pause · , . step frames · c recenter · Home/End");
     body(&mut lines, "  Lists: ↑↓ jk scroll · PgUp/PgDn · Enter expands the selected alert");
@@ -1521,6 +1532,7 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut Hit
     head(&mut lines, "MOUSE");
     body(&mut lines, "  Left click: tabs, location list rows, alert entries, forecast hours/days, radar cell (pins the point)");
     body(&mut lines, "  Right click: context menu on the radar map and on every panel (copy, origin, forecast, zoom, alerts)");
+    body(&mut lines, "  Controls strip: click or right-click a value to open its picker (LOC UNITS MAP LAYER RANGE SPEED THEME)");
     body(&mut lines, "  Wheel: scroll lists · over the radar scope: zoom in / out");
     body(&mut lines, "  Drag on the radar scope: pan the map (release to reload frames)");
     body(&mut lines, "  Hover: highlights rows, tabs and radar cells (cursor readout in RADAR INFO)");
@@ -1541,6 +1553,8 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut Hit
     lines.push(Line::from(""));
     head(&mut lines, "CONFIG");
     body(&mut lines, "  theme = \"amber\" | \"green\" · official_first = true · sweep = true · mouse = true");
+    body(&mut lines, "  map = \"off\" | \"coast\" | \"borders\" | \"full\" · radar_product = \"composite\" | \"rain\" | \"snow\"");
+    body(&mut lines, "  anim_speed = \"slow\" | \"normal\" | \"fast\" · first run and --locate auto-detect the home station");
     body(&mut lines, "  ~/.config/weather-tui/config.toml (--config or WEATHER_TUI_CONFIG to override)");
     let para = Paragraph::new(Text::from(lines))
         .style(pal.base())
@@ -1687,6 +1701,96 @@ fn draw_point(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut Hi
     f.render_widget(Paragraph::new(Text::from(lines)).style(pal.base()).wrap(Wrap { trim: false }), inner);
 }
 
+/// Controls strip under the banner: click (or right-click) a value to open its picker.
+fn draw_controls(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut HitMap) {
+    if area.height == 0 || area.width < 8 {
+        return;
+    }
+    f.render_widget(Block::default().style(pal.base()), area);
+    let loc = app.active_location();
+    let mut used: u16 = 0;
+    for kind in DropdownKind::ALL {
+        let name = kind.control_name();
+        let value = kind.value(&app.config, &loc.name, &app.radar.view);
+        let text = format!(" {name} {value} ▾ ");
+        let w = text.chars().count() as u16;
+        if used + w > area.width {
+            break;
+        }
+        let open = app.dropdown.as_ref().is_some_and(|d| d.kind == kind);
+        let hovered = app.hover == Some(HitTarget::Dropdown(kind));
+        let style = if open {
+            pal.sel()
+        } else if hovered {
+            pal.hover()
+        } else {
+            pal.base()
+        };
+        let row = Rect::new(area.x + used, area.y, w, 1);
+        f.render_widget(Paragraph::new(Line::from(Span::styled(text, style))).style(pal.base()), row);
+        hits.add(row, HitTarget::Dropdown(kind));
+        used += w;
+        if used + 1 <= area.width && kind != DropdownKind::Theme {
+            let sep = Rect::new(area.x + used, area.y, 1, 1);
+            f.render_widget(Paragraph::new(Line::from(Span::styled("│", pal.dim_s()))).style(pal.base()), sep);
+            used += 1;
+        }
+    }
+}
+
+fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut HitMap) {
+    let Some(dd) = &app.dropdown else { return };
+    let items = dropdown::items(dd.kind, &app.config, app.loc_index, &app.radar.view);
+    if items.is_empty() {
+        return;
+    }
+    let title = format!("SELECT // {}", dd.kind.title());
+    let body_w = items
+        .iter()
+        .map(|i| i.label.chars().count() + i.hint.chars().count() + 6)
+        .max()
+        .unwrap_or(12) as u16;
+    let w = body_w.max(title.chars().count() as u16 + 4).min(area.width.saturating_sub(2)).max(18);
+    let h = (items.len() as u16 + 2).min(area.height.saturating_sub(2)).max(3);
+    let max_x = area.x + area.width.saturating_sub(w);
+    let x = dd.x.min(max_x).max(area.x);
+    let below = dd.y.saturating_add(1);
+    let max_y = area.y + area.height.saturating_sub(h);
+    let y = if below <= max_y { below } else { dd.y.saturating_sub(h).max(area.y) };
+    let rect = Rect::new(x, y, w, h);
+    f.render_widget(Clear, rect);
+    let inner = boxed(f, rect, Some(&title), pal, true, hits, PanelKind::General);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    for (i, item) in items.iter().enumerate() {
+        let ry = inner.y + i as u16;
+        if ry >= inner.y + inner.height {
+            break;
+        }
+        let selected = i == dd.selected;
+        let hovered = app.hover == Some(HitTarget::DropdownItem(dd.kind, i));
+        let style = if selected {
+            pal.sel()
+        } else if hovered {
+            pal.hover()
+        } else {
+            pal.base()
+        };
+        let marker = if selected { "▸" } else { " " };
+        let check = if item.checked { "●" } else { " " };
+        let raw = if item.hint.is_empty() {
+            format!(" {marker}{check} {} ", item.label)
+        } else {
+            format!(" {marker}{check} {}  · {} ", item.label, item.hint)
+        };
+        let text = pad_line(&raw, inner.width as usize);
+        let row = Rect::new(inner.x, ry, inner.width, 1);
+        f.render_widget(Paragraph::new(Line::from(Span::styled(text, style))).style(pal.base()), row);
+        hits.add(row, HitTarget::DropdownItem(dd.kind, i));
+    }
+}
+
 fn draw_menu(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut HitMap) {
     let Some(menu) = &app.menu else { return };
     let max_item = menu.items.iter().map(|i| i.label.chars().count()).max().unwrap_or(8) as u16 + 5;
@@ -1764,7 +1868,8 @@ mod tests {
     use crate::api::alerts::{Alert, AlertsResult};
     use crate::api::open_meteo::{parse_forecast, RawForecast, WeatherData};
     use crate::app::{Action, LoadState, MenuAction, PointForecast};
-    use crate::config::{Config, ThemeSetting};
+    use crate::dropdown::DropdownKind;
+use crate::config::{AnimSpeed, Config, MapSetting, RadarProduct, SavedLocation, ThemeSetting, UnitsSetting};
     use crate::crosscheck::compare_radar_coverage;
     use crate::sources::{ChainResult, ForecastSource, SourceId};
     use ratatui::backend::TestBackend;
@@ -2588,5 +2693,230 @@ mod tests {
                 assert_eq!(lines.len(), h as usize);
             }
         }
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn controls_strip_draws_every_picker_on_wide_terminal() {
+        let mut app = test_app(Tab::Dashboard, false);
+        let t = joined(&render(&mut app, 140, 42));
+        for kind in DropdownKind::ALL {
+            let r = app
+                .hits
+                .rect_of(&HitTarget::Dropdown(kind))
+                .unwrap_or_else(|| panic!("missing control {kind:?}"));
+            assert!(r.width > 4 && r.height == 1, "{kind:?}: {r:?}");
+        }
+        for needle in [
+            "LOC WINNIPEG ▾",
+            "UNITS AUTO ▾",
+            "MAP FULL ▾",
+            "LAYER COMPOSITE ▾",
+            "RANGE 240KM ▾",
+            "SPEED NORMAL ▾",
+            "THEME AMBER ▾",
+        ] {
+            assert!(t.contains(needle), "missing {needle:?} in\n{t}");
+        }
+    }
+
+    #[test]
+    fn dropdown_keyboard_navigation_and_escape() {
+        let mut app = test_app(Tab::Dashboard, false);
+        let _ = render(&mut app, 140, 42);
+        key(&mut app, KeyCode::Char('u'));
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("SELECT // UNITS"), "{t}");
+        assert_eq!(app.dropdown.as_ref().unwrap().kind, DropdownKind::Units);
+        assert_eq!(app.dropdown.as_ref().unwrap().selected, 2);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.dropdown.is_none());
+        assert_eq!(app.config.units, UnitsSetting::Metric);
+        assert!(app.status.contains("Units"), "{}", app.status);
+        assert!(app.take_actions().iter().any(|a| matches!(a, Action::SaveConfig)));
+
+        key(&mut app, KeyCode::Char('m'));
+        assert_eq!(app.dropdown.as_ref().unwrap().kind, DropdownKind::Map);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Esc);
+        assert!(app.dropdown.is_none());
+        assert_eq!(app.config.map, MapSetting::Full);
+        key(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.dropdown.as_ref().unwrap().kind, DropdownKind::Theme);
+        key(&mut app, KeyCode::Char('e'));
+        assert!(app.dropdown.is_none());
+        key(&mut app, KeyCode::Char('f'));
+        key(&mut app, KeyCode::End);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.config.anim_speed, AnimSpeed::Fast);
+    }
+
+    #[test]
+    fn dropdowns_open_with_real_mouse_and_right_click() {
+        let mut app = test_app(Tab::Dashboard, false);
+        let _ = render(&mut app, 140, 42);
+        click(&mut app, &HitTarget::Dropdown(DropdownKind::Map));
+        assert_eq!(app.dropdown.as_ref().unwrap().kind, DropdownKind::Map);
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("SELECT // MAP UNDERLAY"), "{t}");
+        assert!(t.contains("COAST"), "{t}");
+        let (x, y) = point_for(&app, &HitTarget::DropdownItem(DropdownKind::Map, 1));
+        app.handle_mouse(mouse(MouseEventKind::Moved, x, y));
+        assert_eq!(app.dropdown.as_ref().unwrap().selected, 1);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        assert!(app.dropdown.is_none());
+        assert_eq!(app.config.map, MapSetting::Coast);
+        assert!(app.take_actions().iter().any(|a| matches!(a, Action::SaveConfig)));
+        let _ = render(&mut app, 140, 42);
+        click(&mut app, &HitTarget::Dropdown(DropdownKind::Speed));
+        assert_eq!(app.dropdown.as_ref().unwrap().kind, DropdownKind::Speed);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1));
+        assert!(app.dropdown.is_none());
+        assert_eq!(app.config.anim_speed, AnimSpeed::Normal);
+        let _ = render(&mut app, 140, 42);
+        right_click(&mut app, &HitTarget::Dropdown(DropdownKind::Theme));
+        assert!(app.menu.is_none());
+        assert_eq!(app.dropdown.as_ref().unwrap().kind, DropdownKind::Theme);
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("SELECT // THEME"), "{t}");
+        click(&mut app, &HitTarget::Dropdown(DropdownKind::Theme));
+        assert!(app.dropdown.is_none());
+    }
+
+    #[test]
+    fn dropdown_applies_all_controls_and_saves() {
+        let mut app = test_app(Tab::Dashboard, false);
+        let _ = render(&mut app, 140, 42);
+        app.apply_dropdown(DropdownKind::Theme, 1);
+        assert_eq!(app.config.theme, ThemeSetting::Green);
+        app.apply_dropdown(DropdownKind::Map, 2);
+        assert_eq!(app.config.map, MapSetting::Borders);
+        app.apply_dropdown(DropdownKind::Product, 2);
+        assert_eq!(app.config.radar_product, RadarProduct::Snow);
+        app.apply_dropdown(DropdownKind::Range, 0);
+        assert_eq!(app.config.radar_zoom, 0);
+        assert_eq!(app.radar.view.zoom, 0);
+        app.apply_dropdown(DropdownKind::Speed, 2);
+        assert_eq!(app.config.anim_speed, AnimSpeed::Fast);
+        app.apply_dropdown(DropdownKind::Units, 1);
+        assert_eq!(app.config.units, UnitsSetting::Imperial);
+        let acts = app.take_actions();
+        assert_eq!(acts.iter().filter(|a| matches!(a, Action::SaveConfig)).count(), 6);
+        let radar_reqs = acts.iter().filter(|a| matches!(a, Action::Radar(_))).count();
+        assert_eq!(radar_reqs, 2, "{acts:?}");
+        let t = joined(&render(&mut app, 140, 42));
+        for needle in ["THEME GREEN", "MAP BORDERS", "LAYER SNOW", "RANGE 960KM", "SPEED FAST"] {
+            assert!(t.contains(needle), "missing {needle:?} in\n{t}");
+        }
+    }
+
+    #[test]
+    fn station_dropdown_switches_locations_adds_and_detects() {
+        let mut app = test_app(Tab::Dashboard, false);
+        app.config.locations.push(SavedLocation {
+            name: "Toronto".into(),
+            region: "Ontario".into(),
+            country: "Canada".into(),
+            country_code: "CA".into(),
+            latitude: 43.65,
+            longitude: -79.38,
+            timezone: "America/Toronto".into(),
+            home: false,
+        });
+        let _ = render(&mut app, 140, 42);
+        key(&mut app, KeyCode::Char('s'));
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("SELECT // SAVED LOCATIONS"), "{t}");
+        assert!(t.contains("★ Winnipeg"), "{t}");
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.loc_index, 1);
+        assert_eq!(app.active_location().name, "Toronto");
+
+        let _ = render(&mut app, 140, 42);
+        app.open_dropdown(DropdownKind::Station);
+        app.apply_dropdown(DropdownKind::Station, 2);
+        assert_eq!(app.mode, InputMode::AddLocation);
+
+        app.mode = InputMode::Normal;
+        let _ = app.take_actions();
+        app.open_dropdown(DropdownKind::Station);
+        app.apply_dropdown(DropdownKind::Station, 3);
+        assert!(app.dropdown.is_none());
+        assert!(app.take_actions().iter().any(|a| matches!(a, Action::DetectLocation)));
+        assert!(app.status.contains("Detecting"), "{}", app.status);
+    }
+
+    #[test]
+    fn applied_detection_sets_home_station_and_switches_to_it() {
+        let mut app = test_app(Tab::Dashboard, false);
+        app.config.locations.push(SavedLocation {
+            name: "Toronto".into(),
+            region: "Ontario".into(),
+            country: "Canada".into(),
+            country_code: "CA".into(),
+            latitude: 43.65,
+            longitude: -79.38,
+            timezone: "America/Toronto".into(),
+            home: false,
+        });
+        let _ = render(&mut app, 140, 42);
+        let _ = app.take_actions();
+        let det = crate::locate::Detection {
+            location: SavedLocation {
+                name: "Calgary".into(),
+                region: "Alberta".into(),
+                country: "Canada".into(),
+                country_code: "CA".into(),
+                latitude: 51.05,
+                longitude: -114.07,
+                timezone: "America/Edmonton".into(),
+                home: false,
+            },
+            source: crate::locate::DetectSource::IpApi,
+            note: "Detected Calgary, Alberta via ipapi.co (51.05, -114.07)".into(),
+            failed: false,
+        };
+        app.apply_located(det);
+        assert_eq!(app.loc_index, 0);
+        assert_eq!(app.active_location().name, "Calgary");
+        assert!(app.active_location().home);
+        assert_eq!(app.config.locations.iter().filter(|l| l.home).count(), 1);
+        assert!(app.config.locations.iter().any(|l| l.name == "Winnipeg" && !l.home));
+        assert!(app.status.contains("ipapi.co"), "{}", app.status);
+        let acts = app.take_actions();
+        assert!(acts.iter().any(|a| matches!(a, Action::SaveConfig)));
+        assert!(acts.iter().any(|a| matches!(a, Action::FetchData)));
+        assert!((app.radar.view.center_lat - 51.05).abs() < 0.01);
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("LOC CALGARY"), "{t}");
+    }
+
+    #[test]
+    fn animation_speed_controls_frame_step() {
+        let mut app = test_app(Tab::Radar, true);
+        let f = sample_frame();
+        app.radar.frames = vec![f.clone(), f.clone(), f.clone()];
+        app.radar.playing = true;
+        app.radar.loading = false;
+        app.config.anim_speed = AnimSpeed::Fast;
+        app.radar.index = 0;
+        app.on_tick(1_000_000);
+        assert_eq!(app.radar.index, 1);
+        app.config.anim_speed = AnimSpeed::Slow;
+        app.radar.index = 0;
+        app.on_tick(1_000_250);
+        assert_eq!(app.radar.index, 0);
+        app.on_tick(1_000_500);
+        assert_eq!(app.radar.index, 0);
+        app.on_tick(1_000_750);
+        assert_eq!(app.radar.index, 0);
+        app.on_tick(1_001_000);
+        assert_eq!(app.radar.index, 1);
     }
 }

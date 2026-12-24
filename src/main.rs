@@ -13,8 +13,8 @@ use weather_tui::api::rainviewer::{RadarFrameRef, RadarIndex, Tile};
 use weather_tui::api::{alerts, now_unix, open_meteo, rainviewer};
 use weather_tui::app::{Action, App, AppEvent, LocationData, RadarReady, RadarRequest};
 use weather_tui::cache::{cached_fetch, Cache};
-use weather_tui::config::{AiBackendSetting, Config, SavedLocation, UnitsSetting};
-use weather_tui::radar::{self, RadarView, GRID_COLS, GRID_ROWS};
+use weather_tui::config::{AiBackendSetting, Config, SavedLocation};
+use weather_tui::radar::{self, GRID_COLS, GRID_ROWS};
 use weather_tui::ui;
 
 const FORECAST_TTL: i64 = 600;
@@ -138,8 +138,10 @@ fn find_or_add_location(cfg: &mut Config, new_loc: SavedLocation) -> (usize, boo
 async fn run(args: Args) -> Result<(), String> {
     let path = args.config.unwrap_or_else(Config::default_path);
     let (mut cfg, warn) = Config::load(&path);
+    // --no-ai applies to this run only; it is never written back to the config file.
+    let mut ai_cfg = cfg.ai.clone();
     if args.no_ai {
-        cfg.ai.backend = AiBackendSetting::Rules;
+        ai_cfg.backend = AiBackendSetting::Rules;
     }
     let client = weather_tui::api::client();
 
@@ -175,7 +177,7 @@ async fn run(args: Args) -> Result<(), String> {
     }
 
     let cache = Cache::new(Cache::default_dir());
-    let intel = Arc::new(Intelligence::from_config(&cfg.ai));
+    let intel = Arc::new(Intelligence::from_config(&ai_cfg));
     let mut app = App::new(path.clone(), cfg, intel);
     let status_note = warn;
 
@@ -640,7 +642,7 @@ fn print_report(app: &App, note: Option<String>) {
                 an.frame_count,
                 an.frame_span_min,
                 local,
-                units.fmt_distance(an.view.width_km(GRID_COLS)),
+                format!("{:.0}", an.view.width_km(GRID_COLS)),
                 an.view.zoom,
                 an.view.cell_km()
             );
@@ -704,6 +706,3 @@ fn current_print_lines(app: &App) -> Vec<String> {
     }
     out
 }
-
-#[allow(dead_code)]
-fn _unused(_: UnitsSetting, _: RadarView, _: &dyn Fn() -> RadarReady) {}

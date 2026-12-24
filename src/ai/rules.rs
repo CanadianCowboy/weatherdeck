@@ -685,10 +685,10 @@ pub fn radar_hint(ctx: &ToolContext) -> String {
             } else {
                 format!("An area of precipitation is {d} from {place}")
             };
-            let sure = if track == "likely" { "likely to arrive" } else { "may arrive" };
+            let verb = if track == "likely" { "and is likely to arrive" } else { "and may arrive" };
             match motion {
-                Some((dir, speed)) => format!("{core}, {}, and is {sure} {} ({}).", motion_phrase(dir, speed), eta_phrase(eta), level_label(max_level)),
-                None => format!("{core} and is {sure} {}.", eta_phrase(eta)),
+                Some((dir, speed)) => format!("{core}, {}, {verb} {} ({}).", motion_phrase(dir, speed), eta_phrase(eta), level_label(max_level)),
+                None => format!("{core} {verb} {}.", eta_phrase(eta)),
             }
         }
         "unlikely" => {

@@ -151,6 +151,8 @@ fn echo_color_c(level: u8, kind: u8) -> Color {
 fn map_style_c(kind: crate::mapdata::MapKind, pal: &Palette) -> Style {
     use crate::mapdata::MapKind;
     match kind {
+        MapKind::Relief => Style::default().fg(Color::Rgb(74, 90, 76)).bg(pal.black),
+        MapKind::Road => Style::default().fg(Color::Rgb(124, 98, 58)).bg(pal.black),
         MapKind::Water => Style::default().fg(Color::Rgb(72, 132, 170)).bg(Color::Rgb(2, 22, 38)),
         MapKind::Coast => Style::default().fg(Color::Rgb(72, 152, 192)).bg(pal.black),
         MapKind::Admin1 => Style::default().fg(Color::Rgb(96, 84, 58)).bg(pal.black),
@@ -1094,27 +1096,34 @@ fn draw_radar_scope(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &
             let mut ch = ' ';
             let mut style = Style::default().fg(pal.dim).bg(pal.black);
             let mut on_map = false;
+            let mut terrain = false;
             if let Some(mc) = map_cell {
                 ch = mc.glyph;
                 style = map_style_c(mc.kind, pal);
                 on_map = true;
+                terrain = mc.kind == crate::mapdata::MapKind::Relief;
             }
-            if !on_map {
-                if col % 10 == 0 || row % 5 == 0 {
+            // Range rings and the centre cross stay visible over hillshade
+            // cells, so terrain never hides the scope grid.
+            if !on_map || terrain {
+                if !on_map && (col % 10 == 0 || row % 5 == 0) {
                     ch = '.';
                 }
                 if dist > cell_km * 0.8 {
                     let k = (dist / ring_km).round();
                     if k >= 1.0 && (dist - k * ring_km).abs() <= cell_km * 0.55 {
                         ch = '·';
+                        if terrain {
+                            style = Style::default().fg(pal.dim).bg(pal.black);
+                        }
                     }
                 }
                 if east.abs() <= cell_km * 0.5 && north.abs() <= cell_km * 0.5 {
                     ch = '+';
                     style = pal.accent_s();
-                } else if north.abs() <= cell_km * 0.35 {
+                } else if !on_map && north.abs() <= cell_km * 0.35 {
                     ch = '-';
-                } else if east.abs() <= cell_km * 0.5 {
+                } else if !on_map && east.abs() <= cell_km * 0.5 {
                     ch = '|';
                 }
             } else if east.abs() <= cell_km * 0.5 && north.abs() <= cell_km * 0.5 {
@@ -1224,7 +1233,7 @@ fn draw_radar_info(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &m
         txt(app.config.radar_product.label(), pal.accent_s()),
         txt(" · MAP ", pal.dim_s()),
         txt(app.config.map.label(), pal.accent_s()),
-        txt(" · Natural Earth", pal.dim_s()),
+        txt(" · Natural Earth + ETOPO + roads", pal.dim_s()),
     ]));
     if let Some(fr) = frame {
         let idx = app.radar.index.min(app.radar.frames.len().saturating_sub(1)) + 1;
@@ -2945,6 +2954,34 @@ use crate::config::{AnimSpeed, Config, MapSetting, RadarProduct, SavedLocation, 
         let buf = render_buf(&mut app, 140, 42);
         assert!(!buf.content.iter().any(|c| c.symbol() == "•" && c.fg == city), "map Off must not draw city markers");
         assert!(buf.content.iter().any(|c| c.symbol() == "▀" && c.fg == snow2), "echo must still draw with map Off");
+    }
+
+    #[test]
+    fn radar_scope_draws_roads_and_hillshade_under_echo() {
+        let mut app = test_app(Tab::Radar, true);
+        let buf = render_buf(&mut app, 140, 42);
+        let text = joined(&buf_lines(&buf));
+        assert!(text.contains("ETOPO"), "radar info should name ETOPO relief: {text}");
+        let road = Color::Rgb(124, 98, 58);
+        assert!(
+            buf.content.iter().any(|c| matches!(c.symbol(), "─" | "│" | "╱" | "╲") && c.fg == road),
+            "Winnipeg radar scope should show roads in the dim road colour"
+        );
+        // Move the scope to the Colorado foothills: dim hillshade glyphs appear.
+        let hills = crate::radar::RadarView::new(39.8, -105.5, 2);
+        app.radar.view = hills;
+        for fr in &mut app.radar.frames {
+            fr.view = hills;
+        }
+        app.map_cache = None;
+        let buf = render_buf(&mut app, 140, 42);
+        let relief = Color::Rgb(74, 90, 76);
+        assert!(
+            buf.content.iter().any(|c| matches!(c.symbol(), "░" | "▒" | "▓") && c.fg == relief),
+            "mountain view should show hillshade cells"
+        );
+        // Echo still uses its bright legend colours above the map.
+        assert!(buf.content.iter().any(|c| c.symbol() == "▀"), "echo should still draw over the improved underlay");
     }
 
     #[test]

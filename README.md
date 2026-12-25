@@ -18,7 +18,7 @@ The release name is WeatherDeck. The built command is `weather-tui`, the origina
 ## Features
 
 - **NOW**: current conditions on the Dashboard. It shows temperature, feels like, wind and gusts, humidity, dew point, pressure and pressure trend, visibility, UV index, AQHI (Canada), sunrise, sunset, day length, moon phase, and the last good data time.
-- **RADAR**: a live radar scope over a map underlay with range rings, a legend, past and forecast frames, a clickable timeline, zoom, pan, pin readout and a hover crosshair. There is no sweep animation. ECCC GeoMet is the official radar; RainViewer is the fallback.
+- **RADAR**: a live radar scope over an offline map underlay with coastlines, borders, lakes, cities, major roads (denser at closer zoom) and terrain hillshade, plus range rings, a legend, past and forecast frames, a clickable timeline, zoom, pan, pin readout and a hover crosshair. There is no sweep animation. ECCC GeoMet is the official radar; RainViewer is the fallback.
 - **HOURLY**: the next 24 hours as a temperature curve and precipitation-chance bars, so you can see when rain or snow starts. The Dashboard also has a selectable hourly list.
 - **WEEKLY**: 7-day high/low range bars with rain and snow chance and precipitation totals, plus 24-hour and 7-day accumulation totals.
 - **OUTLOOK**: a wind compass dial with the past 6 hours of direction change, the hourly and weekly charts, yesterday comparison, sun and moon details.
@@ -61,7 +61,7 @@ cargo test
 python3 tests/pty_mouse.py    # optional direct PTY run; WEATHER_TUI_BIN overrides the binary
 ```
 
-`cargo test` runs 211 tests: 199 library tests, 1 mDNS test, 3 pipeline tests, 1 PTY mouse test and 7 bedside server tests. The PTY test boots the real binary in a pseudo-terminal and sends real mouse and key escape sequences.
+`cargo test` runs 217 tests: 204 library tests, 1 mDNS test, 3 pipeline tests, 1 PTY mouse test and 8 bedside server tests. The PTY test boots the real binary in a pseudo-terminal and sends real mouse and key escape sequences.
 
 Sample text output from `--print` (cut for space):
 
@@ -136,7 +136,7 @@ curl http://localhost:8765/api/radar
 curl -s http://localhost:8765/api/radar/frame/0 | wc -c    # prints 41528 when a frame is ready
 ```
 
-The server announces itself with mDNS as service `_weather-tui._tcp.local.`, instance `Weather TUI`, host `weather-tui.local.`, TXT `version=1` and the port. Radar frames are 288x144 pixels. The last 8 frames are kept in memory and refreshed every `radar_refresh_secs` (default 300 s). Each frame has a 56-byte header: magic `BRD1`, version 1, format 1 (8-bit palette index), width 288, height 144, frame index, frame count, frame Unix time, generated Unix time, palette count 17, and 17 RGB565 colours (34 bytes). Then comes the 288x144 row-major palette index data. Palette slots: 0 background, 1 water, 2 admin line, 3 coast, 4 border, 5 city dot, 6 location marker, 7-11 rain levels 1-5, 12-16 snow levels 1-5.
+The server announces itself with mDNS as service `_weather-tui._tcp.local.`, instance `Weather TUI`, host `weather-tui.local.`, TXT `version=1` and the port. Radar frames are 288x144 pixels. The last 8 frames are kept in memory and refreshed every `radar_refresh_secs` (default 300 s). Each frame has a 56-byte header: magic `BRD1`, version 1, format 1 (8-bit palette index), width 288, height 144, frame index, frame count, frame Unix time, generated Unix time, palette count 17, and 17 RGB565 colours (34 bytes). Then comes the 288x144 row-major palette index data. Palette slots: 0 background, 1 water, 2 admin line / terrain relief, 3 coast, 4 border / road, 5 city dot, 6 location marker, 7-11 rain levels 1-5, 12-16 snow levels 1-5. Radar frames use the same embedded roads and relief as the TUI; relief reuses the dim admin slot and roads reuse the border slot, so the 17-colour palette and 41528-byte frame size are unchanged.
 
 ### Firmware build and flash
 
@@ -191,8 +191,12 @@ Use the STL files one part per slicer job, or open both parts at once in the 3MF
 | NWS (`api.weather.gov`) | US current conditions, forecast and alerts | US Government work, public domain. NWS asks for attribution and a descriptive User-Agent; the app sends one. | United States only. No API key. |
 | Open-Meteo | Always-on cross-check, fallback, derived extras (visibility, UV, past hours, yesterday, daily totals), geocoding | Data under [CC BY 4.0](https://open-meteo.com/en/licence). Free API for non-commercial use with attribution. | Free tier: under 10,000 calls/day, 5,000/hour, 600/minute, 300,000/month. Commercial use needs a paid plan. No uptime guarantee. |
 | RainViewer | Radar fallback and radar coverage cross-check | Free public API for personal and educational use only; attribution requested with a link to [rainviewer.com](https://www.rainviewer.com/api.html) | Free data is past radar only, about 2 hours at 10-minute steps, zoom up to 7, 100 requests/IP/minute. No SLA; data can be discontinued. Not for commercial or high-volume use. |
-| Natural Earth | Embedded map underlay (coastlines, borders, lakes, cities) | [Public domain](https://www.naturalearthdata.com/about/terms-of-use/) | 1:50m scale; no street-level detail. |
+| Natural Earth (base) | Embedded map underlay: coastlines, lakes, country and state/province borders, cities | [Public domain](https://www.naturalearthdata.com/about/terms-of-use/) | 1:50m scale; no street-level detail. |
+| Natural Earth 1:10m roads | Embedded radar underlay roads (major highways and secondary roads) | [Public domain](https://www.naturalearthdata.com/about/terms-of-use/); "Made with Natural Earth" is optional | 1:10m scale, simplified to about 1 km; main highways and major roads only, no local streets. Visibility opens one tier per zoom step, so roads are denser at closer zoom. |
+| NOAA NCEI ETOPO 2022 | Embedded terrain hillshade under the radar echo (ETOPO 2022 15 arc-second global relief model, sampled to 0.5° global and 0.1° North America grids) | [CC0 1.0 Universal (public domain)](https://creativecommons.org/publicdomain/zero/1.0/). Attribution: NOAA National Centers for Environmental Information. 2022. *ETOPO 2022 15 Arc-Second Global Relief Model*. doi:[10.25921/fd45-gt74](https://doi.org/10.25921/fd45-gt74). Not for navigation. | Embedded and offline; heights quantized to 20 m; shaded relief appears on slopes over about 15 m/km, so flat prairie stays clear. |
 | ipapi.co and ipinfo.io | First-run and `--locate` IP geolocation | Free key-less tiers; check each provider's terms | Needs network; falls back to timezone and city, then Winnipeg. |
+
+The map underlay is fully embedded (`data/ne_map.bin`, `data/roads.bin`, `data/relief.bin`), so roads and terrain draw offline with no API key and need no network cache. The MIT licence covers the app code, documentation and case files; the embedded map data keeps its own open licences above (Natural Earth public domain, ETOPO 2022 CC0 1.0). Rebuild scripts: `scripts/gen_map.py`, `scripts/gen_roads.py` and `scripts/gen_relief.py`.
 
 Cross-check details: Open-Meteo and RainViewer are always fetched as cross-check partners. The app compares fields such as current temperature, feels like, wind speed and direction, precipitation, next 12-hour rain/snow and radar coverage. It reports `AGREE` or `DISAGREE` with the difference and a confidence score with reasons. Official data stays primary by policy when it covers the place. The **SOURCES** tab and `--print` show every value with its origin.
 

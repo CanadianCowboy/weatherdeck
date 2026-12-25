@@ -8,7 +8,9 @@
 //!
 //! Colours and map underlay match the TUI radar screen:
 //! * echo colours: `radar::echo_color` (rain and snow ramps, levels 1..5)
-//! * map underlay: Natural Earth data (`mapdata`) with the same colours
+//! * map underlay: Natural Earth data plus ETOPO 2022 relief and roads
+//!   (`mapdata`), reusing palette slots 2 and 4 so the fixed 17-colour
+//!   format and 41528-byte frame size do not change
 //! * background: the active theme background
 //! * location marker: the theme bright colour
 //!
@@ -175,6 +177,10 @@ fn draw_line(buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32, idx: u8) {
 
 fn map_index(kind: MapKind) -> u8 {
     match kind {
+        // The board palette is fixed at 17 slots; reuse the dim admin/border
+        // slots for terrain relief and roads. Echo colours sit above both.
+        MapKind::Relief => IDX_ADMIN,
+        MapKind::Road => IDX_BORDER,
         MapKind::Water => IDX_WATER,
         MapKind::Admin1 => IDX_ADMIN,
         MapKind::Coast => IDX_COAST,
@@ -183,9 +189,37 @@ fn map_index(kind: MapKind) -> u8 {
     }
 }
 
+fn draw_polyline_pixels(buf: &mut [u8], pm: &PixelMap<'_>, line: &[(f32, f32)], idx: u8) {
+    for seg in line.windows(2) {
+        let (x0, y0) = (seg[0].0 as f64, seg[0].1 as f64);
+        let (x1, y1) = (seg[1].0 as f64, seg[1].1 as f64);
+        if (x0 < pm.lon_lo && x1 < pm.lon_lo)
+            || (x0 > pm.lon_hi && x1 > pm.lon_hi)
+            || (y0 < pm.lat_lo && y1 < pm.lat_lo)
+            || (y0 > pm.lat_hi && y1 > pm.lat_hi)
+        {
+            continue;
+        }
+        // Split long segments so wrap-around and clipping stay correct.
+        let steps = ((x1 - x0).abs().max((y1 - y0).abs()) / 0.5).ceil().max(1.0) as usize;
+        let mut prev: Option<(i32, i32)> = None;
+        for k in 0..=steps {
+            let t = k as f64 / steps as f64;
+            let (px, py) = pm.project(y0 + (y1 - y0) * t, x0 + (x1 - x0) * t);
+            let p = (px.round() as i32, py.round() as i32);
+            if let Some(q) = prev {
+                draw_line(buf, q.0, q.1, p.0, p.1, idx);
+            }
+            prev = Some(p);
+        }
+    }
+}
+
 /// Rasterise the map underlay for `view` into a palette-index buffer.
-/// Lakes are filled first, then coastlines, then state/province lines and
-/// borders, then city dots, in the same priority order as the TUI radar.
+/// Lakes are filled first, then terrain hillshade and roads, then coastlines,
+/// state/province lines, borders and city dots, in the same priority order as
+/// the TUI radar. Relief and roads reuse the existing admin/border slots so
+/// the device palette format stays exactly 17 entries.
 pub fn map_canvas(view: &RadarView, style: MapSetting, pal: &Palette) -> Vec<u8> {
     let _ = pal; // background slot 0 already carries the theme colour
     let mut buf = vec![IDX_BG; RADAR_W * RADAR_H];
@@ -225,41 +259,46 @@ pub fn map_canvas(view: &RadarView, style: MapSetting, pal: &Palette) -> Vec<u8>
         }
     }
 
-    // 2. Line layers, in priority order.
+    let detail = matches!(style, MapSetting::Borders | MapSetting::Full);
+    if detail {
+        // 2. Hillshade relief: dim pixels on slopes, skipped on water and
+        // flat prairie. Reuses IDX_ADMIN; roads and lines draw over it.
+        let step_km = (pm.km_px * 2.0).max(1.0);
+        for py in 0..RADAR_H {
+            for px in 0..RADAR_W {
+                let idx = py * RADAR_W + px;
+                if buf[idx] == IDX_WATER {
+                    continue;
+                }
+                let (lat, lon) = pm.unproject(px, py);
+                if map.relief_shade(lat, lon, step_km).is_some() {
+                    buf[idx] = IDX_ADMIN;
+                }
+            }
+        }
+        // 3. Roads: one-pixel dim lines, visibility grows with radar zoom.
+        let limit = mapdata::road_zoom_limit(view.zoom);
+        for road in &map.roads {
+            if road.min_zoom > limit || road.pts.len() < 2 {
+                continue;
+            }
+            draw_polyline_pixels(&mut buf, &pm, &road.pts, IDX_BORDER);
+        }
+    }
+
+    // 4. Line layers, in priority order: coast, then admin lines, then borders.
     let mut lines: Vec<(&[Vec<(f32, f32)>], u8)> = vec![(&map.coast, IDX_COAST)];
-    if matches!(style, MapSetting::Borders | MapSetting::Full) {
+    if detail {
         lines.push((&map.admin1, IDX_ADMIN));
         lines.push((&map.borders, IDX_BORDER));
     }
     for (polylines, idx) in lines {
         for line in polylines {
-            for seg in line.windows(2) {
-                let (x0, y0) = (seg[0].0 as f64, seg[0].1 as f64);
-                let (x1, y1) = (seg[1].0 as f64, seg[1].1 as f64);
-                if (x0 < pm.lon_lo && x1 < pm.lon_lo)
-                    || (x0 > pm.lon_hi && x1 > pm.lon_hi)
-                    || (y0 < pm.lat_lo && y1 < pm.lat_lo)
-                    || (y0 > pm.lat_hi && y1 > pm.lat_hi)
-                {
-                    continue;
-                }
-                // Split long segments so wrap-around and clipping stay correct.
-                let steps = ((x1 - x0).abs().max((y1 - y0).abs()) / 0.5).ceil().max(1.0) as usize;
-                let mut prev: Option<(i32, i32)> = None;
-                for k in 0..=steps {
-                    let t = k as f64 / steps as f64;
-                    let (px, py) = pm.project(y0 + (y1 - y0) * t, x0 + (x1 - x0) * t);
-                    let p = (px.round() as i32, py.round() as i32);
-                    if let Some(q) = prev {
-                        draw_line(&mut buf, q.0, q.1, p.0, p.1, idx);
-                    }
-                    prev = Some(p);
-                }
-            }
+            draw_polyline_pixels(&mut buf, &pm, line, idx);
         }
     }
 
-    // 3. City dots for the full style.
+    // 5. City dots for the full style.
     if style == MapSetting::Full {
         for city in &map.cities {
             let (lat, lon) = (city.lat as f64, city.lon as f64);

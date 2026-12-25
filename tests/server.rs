@@ -235,6 +235,32 @@ fn map_off_gives_plain_background() {
     assert!(idx.iter().all(|&i| i == radar_image::IDX_BG || i == radar_image::IDX_MARKER));
 }
 
+#[test]
+fn board_canvas_uses_roads_and_relief_in_existing_palette() {
+    let pal = theme::palette(weather_tui::config::ThemeSetting::Amber);
+    let wpg = RadarView::new(49.8951, -97.1384, 2);
+    let full = map_canvas(&wpg, weather_tui::config::MapSetting::Full, &pal);
+    let coast = map_canvas(&wpg, weather_tui::config::MapSetting::Coast, &pal);
+    let count = |buf: &[u8], idx: u8| buf.iter().filter(|&&i| i == idx).count();
+    // Winnipeg z2 has no country/state border in view, so border-slot pixels
+    // in Full come from roads (Coast style draws no roads).
+    let roads_full = count(&full, radar_image::IDX_BORDER);
+    assert!(roads_full > 100, "Winnipeg board canvas should show roads, got {roads_full} px");
+    assert_eq!(count(&coast, radar_image::IDX_BORDER), 0, "Coast style must not draw roads");
+    assert_eq!(full.len(), RADAR_W * RADAR_H);
+
+    // Colorado foothills: reused admin slot carries terrain relief pixels.
+    let hills = RadarView::new(39.8, -105.5, 2);
+    let hill = map_canvas(&hills, weather_tui::config::MapSetting::Full, &pal);
+    let relief_hills = count(&hill, radar_image::IDX_ADMIN);
+    let relief_prairie = count(&full, radar_image::IDX_ADMIN);
+    assert!(relief_hills > 5000, "foothills board canvas should show relief, got {relief_hills} px");
+    assert!(relief_hills > relief_prairie * 10, "relief should stand out over flat prairie: hills={relief_hills}, prairie={relief_prairie}");
+    // Existing 17-slot palette and 41528-byte frame format are unchanged.
+    assert_eq!(radar_image::PALETTE_LEN, 17);
+    assert_eq!(radar_image::FRAME_BYTES, 41528);
+}
+
 fn seeded_state() -> ServerState {
     let loc = SavedLocation::winnipeg();
     let w = weather();

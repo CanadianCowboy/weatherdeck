@@ -3,6 +3,15 @@
 All notable changes to WeatherDeck are recorded here. The project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Radar map underlay now draws Natural Earth 1:10m roads (denser at closer
+  zoom) and ETOPO 2022 shaded terrain relief, embedded offline with no API
+  key. The bedside radar frames reuse two existing palette slots for the new
+  roads and relief, so the 17-colour format is unchanged.
+
 ## [0.0.1] - 2026-12-25
 
 First public release of WeatherDeck.

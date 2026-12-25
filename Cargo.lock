@@ -1818,6 +1818,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "dirs",
+ "flate2",
  "mdns-sd",
  "png",
  "ratatui",

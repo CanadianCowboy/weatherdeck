@@ -4,7 +4,7 @@ Terminal weather console with live radar, source cross-checks, and an ESP32 beds
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-edition%202021-orange.svg?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-0.0.1-blue.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/github/v/release/CanadianCowboy/weatherdeck)](https://github.com/CanadianCowboy/weatherdeck/releases)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg?logo=linux&logoColor=black)](#build-and-run)
 
 ## What it is

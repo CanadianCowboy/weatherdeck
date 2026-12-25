@@ -1,465 +1,340 @@
-# weather-tui
+# WeatherDeck
 
-A mouse-driven, tactical weather console for the terminal, written in Rust
-with [ratatui](https://ratatui.rs). It looks like a field command console
-(NORAD-style amber or green phosphor, boxed frames, station ID, grid
-reference, UTC + local clocks, flashing alert banner, radar scope with a map
-underlay, range rings, bearing ticks, sweep and pins), and it drives
-completely with the mouse as well as the keyboard.
+WeatherDeck is a weather app that runs in two places:
 
-Weather comes from **official sources first** (ECCC, NWS, ECCC GeoMet radar),
-with third-party sources (Open-Meteo, RainViewer) as cross-check partner and
-fallback. A rule-based intelligence layer compares the sources field by field,
-tracks what changed since the last refresh and over saved history, and shows a
-confidence score with reasons. No chat, no API keys, no paid services. Runs
-offline-safe: the last good data is cached on disk and shown with a
-`CACHED (offline)` marker when the network is down.
+- **In the terminal**: a full-screen, mouse-driven weather console with live
+  radar, alerts, forecasts, source cross-checks and personal watch rules.
+- **On a bedside display**: an ESP32 board with a 2.8 inch touch screen. It
+  pulls weather and radar frames from WeatherDeck on your local network.
 
-```bash
-cargo build --release
-./target/release/weather-tui              # auto-detects the location on first run
-./target/release/weather-tui --locate     # re-detect the machine location now
-./target/release/weather-tui "Brandon"    # geocode, save and open a place
-./target/release/weather-tui --print      # text report, no TUI (pipe-friendly)
-./target/release/weather-tui --help
+It uses free, key-less public weather sources. Official sources come first
+(Environment Canada and the US National Weather Service), and a second source
+is always fetched as a cross-check partner and fallback. There is no chat UI
+and no paid service. The release name is WeatherDeck; the built binary is
+named `weather-tui` (the original project name). The current version is
+`0.0.1` and `weather-tui --version` prints `weatherdeck 0.0.1`.
+
+## Screens
+
+The terminal app has seven tabs. Switch with the mouse or the number keys.
+The console uses a military field-console look with amber or green phosphor
+colours.
+
+| Tab | What it shows |
+| --- | --- |
+| **1 DASH** | Current conditions, alerts banner, current/hourly/daily panels. Current conditions include temperature, feels like, wind and gusts, humidity, dew point, pressure and trend, visibility, UV index, AQHI (Canada), sunrise and sunset, day length, moon phase, source chain, and the last good data time. |
+| **2 RADAR** | Live radar scope with a map underlay, range rings, legend, zoom, pan, pin readout and a clickable timeline for past and forecast frames. No sweep animation. |
+| **3 INTEL** | Briefing text from the built-in rules engine, or from an optional local model. It lists changes since the last refresh, history trends, ranked flags, source cross-check and radar nowcast confidence. |
+| **4 ALERT** | Active official alerts with full text, severity colour, expiry and a plain-language meaning. Personal watch hits also appear here as `[WATCH]`. |
+| **5 HELP** | Full field manual: mouse actions, keys, source policy, config paths and limits. |
+| **6 OUTLK** | Wind compass dial with past 6 hour direction shift, 24 hour temperature curve and precipitation chance bars, 7 day high/low range bars, rain/snow totals for 24 hours and 7 days, sun and moon block, and yesterday comparison. |
+| **7 SRC** | Station or grid point origin for each source, freshness, and the field-by-field cross-check difference with reasons. |
+
+The alert banner shows only when an official alert or a watch rule is active.
+Click it to open the alerts tab or the watch rules.
+
+### Text captures
+
+These are text captures from `--print`, cut for space. The TUI uses box
+drawing, colours and mouse menus; it is not a bitmap screenshot.
+
+```text
+Weather TUI — Winnipeg, Manitoba · units °C
+Source: ECCC citypage (GeoMet) [OFFICIAL]
+CURRENT
+  ◐ -11°C  Partly cloudy
+  Feels like -11°C · Humidity 75% · Wind NW 0 km/h · Pressure 1003 hPa
+NEXT 12 HOURS
+  15:00  ❄     -8°    -18°    30    NW 40 km/h  60 km/h  Slight snow
+  16:00  ❄     -9°    -19°    30    NW 40 km/h  60 km/h  Slight snow
+  17:00  ◐     -9°    -20°     0    NW 40 km/h            Partly cloudy
 ```
 
-## Location detection
+```text
+OUTLOOK
+  Dew point -15°C · Visibility 18 km · UV 1.3 (LOW)
+  Sunrise 08:25 · Sunset 16:31 · Day length 8h 06m · ● FULL MOON
+  Next 24h: rain 0.0 mm · snow 0.0 cm | Next 7 days: rain 0.0 mm · snow 0.0 cm
+  Yesterday: High -8° / low -13° · wind 20 km/h · rain 0.0 mm · snow 0.0 cm. Today's high is 2° colder.
+  Wind past 6h: 09:00 NNW → 15:00 NW (-21° turn)
+  AQHI 1.8 (LOW — ideal air quality) · Winnipeg · 2026-12-24T19:00:00Z
+```
 
-On first run with no saved location, and whenever `--locate` is passed or
-**Detect location (auto)** is picked in the LOC dropdown, the app finds where
-the machine is:
+```text
+RADAR [ECCC GeoMet radar composite [OFFICIAL]]
+  6 frames over 60 min · latest frame Thu 13:54 local · view 240 km across (zoom 2, 2.50 km per cell)
+  Echo covers 0.2% of view · peak moderate · at location none · nearest echo 40 km northwest
+```
 
-1. `ipapi.co` (key-less IP geolocation, 2.5 s timeout);
-2. `ipinfo.io` (key-less fallback, 2.5 s timeout);
-3. system timezone → nearest main city from the built-in city table;
-4. Winnipeg, with a clear note that detection failed.
+## Sources
 
-The status line shows what was detected and which source supplied it. A
-detected station is saved to the config as the home station (`home = true`,
-shown as `★` in the location picker) and becomes the active station. Manual
-add, rename, switch and remove all still work, and old saved stations are
-kept.
-
-## Controls
-
-### Mouse
-
-Mouse capture uses crossterm with SGR mode (`?1006` plus button/motion
-tracking). Capture is turned off and the terminal is restored on quit, on
-`q`/`Ctrl-C`, on panic (custom panic hook) and on `SIGTERM`/`SIGHUP`/`SIGINT`.
-Copy actions use OSC 52, so they need a terminal that accepts clipboard
-escapes.
-
-| Action | What it does |
-| --- | --- |
-| Left click tab | Switch section (DASH / RADAR / INTEL / ALERT / HELP) |
-| Left click a control in the controls strip | Open its dropdown (`LOC`, `UNITS`, `MAP`, `LAYER`, `RANGE`, `SPEED`, `THEME`) |
-| Right click a control | Open that field's picker directly |
-| Left click a dropdown row | Pick that entry |
-| Click outside / `Esc` | Close the dropdown |
-| Left click hourly row | Select that hour (title shows `SEL hh:00`, status line shows the summary) |
-| Left click daily row | Select that day (status line shows the day line) |
-| Left click alert row | Expand / collapse the alert (rank, time and meaning are shown) |
-| Left click location row (picker) | Switch to that saved location |
-| Left click radar cell | Pin the cell and show the nearest cell readout in RADAR INFO |
-| Left click banner | Open the Alerts tab |
-| Right click anywhere | Context menu for the tab, panel, radar cell, alert row or location row under the cursor; the same menu works with arrows + Enter or Esc |
-| Mouse wheel | Scroll the hourly list, briefing, alerts list or help; over the radar scope it zooms in / out |
-| Drag on the radar scope | Pan the radar view (a click without movement pins instead) |
-| Middle click on the radar | Recenter on the current location |
-| Hover | Highlights clickable rows, tabs, controls and menu items; shows a crosshair `┼` on the radar cell under the cursor |
-
-Context menus exist for every panel: radar cell (set as radar origin,
-forecast at this point, copy raw cell value, copy coordinates, recenter, zoom
-in/out), tabs, CURRENT, HOURLY, DAILY, alerts banner/list/detail, INTEL,
-SOURCES, RADAR INFO, help, status bar, console header/footer, location rows
-(switch, rename, remove, add) and the point forecast popup.
-
-### Keys
-
-All pass-1 and pass-2 keys still work.
-
-| Key | What it does |
-| --- | --- |
-| `1` `2` `3` `4` `5` / `Tab` | Dashboard · Radar · Briefing · Alerts · Help |
-| `r` | Refresh weather, alerts and radar now |
-| `s` | Saved-location dropdown (switch, add, detect) |
-| `u` | Units dropdown |
-| `m` | Map underlay dropdown |
-| `y` | Radar layer dropdown (composite / rain / snow) |
-| `g` | Radar range dropdown |
-| `f` | Animation speed dropdown |
-| `e` | Theme dropdown |
-| `l` | Saved locations list: `Enter` use, `a` add by name, `x` remove, `Esc` cancel; right-click a row to switch/rename/remove/add |
-| `d` | Detect location (auto) |
-| `t` | Toggle theme (amber / green phosphor) |
-| `n` / `p` | Next / previous saved location |
-| Dropdown open | `↑`/`↓` or `Home`/`End` move, `Enter` picks, `Esc` closes, another control key opens that picker |
-| Dashboard | `↑`/`↓` scroll the hourly list, `←`/`→` select the hour |
-| Radar | arrows or `hjkl` pan, `+`/`-` zoom, `space` play/pause loop, `,`/`.` step frames, `c` recenter, `Home`/`End` oldest/newest |
-| Briefing / Alerts / Help | `↑`/`↓`, `PgUp`/`PgDn` scroll; `Enter` expands an alert |
-| `q` / `Ctrl-C` | Quit |
-
-The controls strip sits under the header and shows every picker's current
-value. It is hidden on very short terminals; the keys and context menus still
-work there.
-
-## Radar and map underlay
-
-The scope draws a real map under the precipitation echo, in dim colours, so
-the echo still pops:
-
-* **Data**: Natural Earth 1:50m coastlines, lakes, country borders, state and
-  province borders, plus major city points and labels, embedded in the binary
-  (`data/ne_map.bin`, generated by `scripts/gen_map.py`). No key, no network,
-  no tile server.
-* **Styles**: `OFF` (echo only), `COAST` (coast + lakes), `BORDERS` (+ country
-  and state/province lines), `FULL` (+ major cities and labels). Pick with
-  `MAP` or `m`.
-* **Order**: map first, echo on top, then range rings, markers, city labels,
-  the `◉` location marker, the `◆` pin and the `┼` hover marker.
-* **Echo palette**: dBZ-like classes (weak / light / moderate / heavy / very
-  heavy) with separate rain and snow colours, keyed to the same classes as
-  the on-screen legend. Weak echo stays visible, strong echo is bright.
-* **Legend and scale**: intensity legend with classes and colours, a range
-  scale in km, the current range width, and the frame time. The `LAYER` picker
-  filters composite, rain only or snow only.
-* **Range**: 960 / 480 / 240 / 120 / 60 / 30 km wide (`RANGE` or `g`), or zoom
-  with the wheel and `+`/`-`.
-
-## Source policy as built
+No API keys are needed. Open-Meteo and RainViewer are always fetched as
+cross-check partners; official data is kept as primary by policy when it
+covers the place.
 
 | Tier | Source | Used for |
 | --- | --- | --- |
-| Official | ECCC citypage (`api.weather.gc.ca/collections/citypageweather-realtime`) | Current conditions + forecast for Canadian locations |
-| Official | NWS (`api.weather.gov` points → hourly / gridpoint / nearest station observation) | Current conditions + forecast for US locations |
-| Official | ECCC GeoMet alerts + NWS alerts | Alerts (point-in-polygon filtered for ECCC) |
-| Official | ECCC GeoMet WMS radar (`RADAR_1KM_RRAI` + `RADAR_1KM_RSNO`, EPSG:4326, 6-min product grid) | Radar for views whose center is in 15..85N, 170W..40W (rain + snow composited) |
-| Third-party | Open-Meteo | Always fetched: cross-check partner, and fallback when official fails or does not cover the country |
-| Third-party | RainViewer | Radar fallback when GeoMet fails or the view is outside its coverage; also the radar coverage cross-check when GeoMet is used |
+| Official | ECCC citypage (`api.weather.gc.ca`) | Current conditions and forecast for Canadian places |
+| Official | NWS (`api.weather.gov`) | Current conditions and forecast for US places |
+| Official | ECCC GeoMet alerts and NWS alerts | Weather alerts (Canada and US only) |
+| Official | ECCC GeoMet AQHI observations | Air Quality Health Index for Canadian points (cached 30 min) |
+| Official | ECCC GeoMet WMS radar (`RADAR_1KM_RRAI` + `RADAR_1KM_RSNO`) | Radar rain and snow composite for North America |
+| Cross-check | Open-Meteo | Always fetched: field-by-field cross-check, fallback, and extra fields when the official payload lacks them |
+| Cross-check | RainViewer | Radar fallback and radar coverage cross-check |
 
-How the chain behaves:
+The cross-check compares fields such as current temperature, feels like, wind
+speed and direction, precipitation, next 12 hour temperatures/rain/snow and
+radar coverage. It produces a confidence score with reasons and flags
+`AGREE` or `DISAGREE` with the difference. The **SRC** tab and `--print`
+show every value with its origin.
 
-* **Forecast/conditions**: official source is tried first for CA/US. Open-Meteo
-  is always fetched too (it is the comparison partner). If the official
-  source fails or returns no data, Open-Meteo becomes the primary. If both
-  answer, the cross-check decides: official wins unless it is cached/stale
-  while the third-party source is fresh. Other countries use Open-Meteo only
-  and say so in the SOURCES panel.
-* **Alerts**: official only (ECCC GeoMet for Canada, NWS for the US). Other
-  countries show an explicit "no alert feed" note instead of pretending there
-  are no alerts.
-* **Radar**: GeoMet official first when the view is in coverage. If GeoMet
-  errors or returns no frames, RainViewer is used instead. When GeoMet is
-  used, RainViewer's latest coverage is fetched for the radar coverage
-  cross-check (a failure just means no radar check).
-* **Visible provenance**: every panel title carries a source badge such as
-  `[ECCC·OFF]`, `[OPENMETEO·3P]`, `[GEOMET·OFF]`. The SOURCES // CROSS-CHECK
-  panel lists each source tried, its tier, freshness, errors, the preferred
-  source, the confidence and the reasons. Panel bodies and the radar info
-  panel repeat the full source name and tier.
-* **Cache per source**: disk cache keys are per source and location
-  (`eccc_citypage_<loc>`, `nws_<loc>`, `forecast_<loc>`, `alerts_<loc>`,
-  RainViewer index). TTL: forecast 10 min, alerts 5 min, radar index 5 min.
-  Stale entries are used only when the live fetch fails and are marked
-  `CACHED`. RainViewer tiles are cached in memory per session. GeoMet radar
-  frames are fetched fresh on each radar rebuild (the product updates every
-  6 min).
-* **Politeness**: one shared reqwest client with a descriptive User-Agent
-  (`weather-tui/<version> ...`), 8 s connect timeout, 20 s request timeout,
-  per-source caching, concurrent-but-bounded tile fetches, and GeoTIFF/WMS
-  requests sized to the visible view.
+## Keys and mouse
 
-Map data: [Natural Earth](https://www.naturalearthdata.com/), 1:50m
-Cultural and Physical vectors, public domain.
+| Key | Action |
+| --- | --- |
+| `1`..`7` / `Tab` | Dashboard, Radar, Briefing, Alerts, Help, Outlook, Sources |
+| `r` | Refresh weather, alerts, AQHI and radar now |
+| `i` | Auto refresh interval picker |
+| `u` | Units picker (metric/imperial, °C/°F, km/h/mph, mm/in) |
+| `s` or `l` | Saved locations picker; `a` adds by name, `x` removes, `Enter` uses, `Esc` cancels |
+| `d` | Detect location automatically |
+| `n` / `p` | Next / previous saved location |
+| `w` | My watch rules (frost, wind, rain/snow start, temperature drop) |
+| `x` | Export the current view: text file, HTML file, or clipboard copy |
+| `m` / `y` / `g` / `f` / `e` | Map underlay / radar layer / radar range / animation speed / theme pickers |
+| `t` | Toggle amber / green theme |
+| Dashboard | `↑`/`↓` scroll the hourly list, `←`/`→` select an hour |
+| Radar | Arrows or `hjkl` pan, `+`/`-` zoom, `Space` play/pause, `,`/`.` step frames, `c` recenter, `Home`/`End` oldest/newest, click a timeline tick |
+| Briefing / Alerts / Help / Outlook / Sources | `↑`/`↓`, `PgUp`/`PgDn` scroll; `Enter` expands an alert |
+| Watch rules | `Space`/`Enter` toggle a rule, `+`/`-` change threshold, `a` add, `x` remove, `Esc` close |
+| `q` / `Ctrl-C` | Quit |
 
-## AI cross-check between sources
+The controls strip under the header shows `LOC`, `UNITS`, `MAP`, `LAYER`,
+`RANGE`, `SPEED`, `REFRESH` and `THEME`. Left click a control to open it, or
+right click it to open that picker directly. Right click any panel, radar
+cell, alert row, location row or tab for its context menu. Left click hourly
+or daily rows to select them, click the radar to pin a cell, hover for a
+crosshair, use the wheel to zoom the radar, and drag to pan. Middle click the
+radar recenters on the current place.
 
-The rule and tool layer does real computation; the optional model only
-narrates the result. No chat interface.
+## Build and run
 
-* **Fields compared** (official vs third-party): current temp (±2 °C), feels
-  like (±3 °C), wind speed (±10 km/h), wind direction (±45°), current precip
-  (±1 mm), next-12h mean temp (±2.5 °C), next-12h rain (±2 mm), next-12h snow
-  (±2 cm), next-12h precip chance (±30 %), next-12h max gust (±15 km/h), and
-  radar coverage (≥ 8 percentage points AND > 50 % relative difference).
-* **Status per field**: AGREE, DISAGREE or N/A (missing on one side), with a
-  one-line explanation of why the field landed there. Delta is always
-  third-party minus official.
-* **Confidence**: score starts at 100, −25 per disagreement, −5 per missing
-  field, −10 per stale source, −10 per observation more than 2 h older than
-  the freshest source, −5 per fetch older than 1 h, −5 for a > 90 min gap
-  between the two observation times, clamped 15..100. HIGH = 0
-  disagreements, ≤ 1 missing and ≤ 5 points of penalties; MEDIUM = ≤ 1
-  disagreement and ≤ 20 points; otherwise LOW. The reasons are listed in the
-  panel, the briefing and `--print`.
-* **Trust decision**: official tier stays primary by policy, unless it is
-  stale while the third-party source is fresh, in which case third-party
-  becomes primary. The reason is stored and shown.
-* **Consumers**: the SOURCES // CROSS-CHECK panel and radar CROSS-CHECK panel,
-  the briefing (INTEL tab: `XCHK <level> <score>` line, `REASONS:` line and
-  the `crosscheck` list in `Briefing`), the rules text, the `--print` report,
-  and the tool registry (`cross_check_sources`) so the model digest carries
-  the verdict as context. The model never computes the comparison itself.
-
-## Built-in intelligence
-
-All of this runs with rules only; the model backend is optional narration.
-
-* **What changed since last refresh**: temperature, wind, pressure and
-  condition deltas against the previous refresh of the same station (or the
-  last cached sample after a restart), with the age of the old snapshot.
-* **History trends**: a small per-location history (up to 48 samples, saved
-  to the cache as `history`) gives temperature, pressure and wind trends over
-  the saved window, plus min/max.
-* **Radar nowcast**: motion track, distance, ETA to the saved location, and a
-  nowcast confidence score with reasons (frame count, span, motion
-  steadiness, track alignment, ETA near-term).
-* **Alerts**: ranked by severity and ending time, with rank number, time
-  phrase ("ends in 2 h 10 min"), and a plain-language "what it means for
-  you" line in the list, detail view and briefing.
-* **Cross-check**: out-of-date detection, per-field explanation, confidence
-  with reasons (above).
-* **Model (optional)**: an OpenAI-compatible endpoint receives the tool
-  digest and the rule draft, and may rewrite the headline, next 12 h, commute,
-  flags, radar hint, changes and history. Missing or invalid model keys fall
-  back to the rule text. `--no-ai` forces rules for one run.
-
-Tool registry (9 tools): `get_current`, `get_forecast`, `get_alerts`,
-`get_radar_summary`, `get_history`, `compute_trends`,
-`get_refresh_changes`, `get_history_trends`, `cross_check_sources`.
-
-## Units and configuration
-
-`units = "auto"` (default) picks imperial for US locations and metric
-everywhere else. Force it with `units = "metric"` or `units = "imperial"`, or
-use the `UNITS` dropdown.
-
-`~/.config/weather-tui/config.toml` (override with `--config` or
-`WEATHER_TUI_CONFIG`). A missing file means defaults, auto-detection and
-Winnipeg as the fallback station.
-
-```toml
-units = "auto"            # auto | metric | imperial
-refresh_secs = 600        # weather refresh (30..86400)
-radar_refresh_secs = 300  # radar index + frame refresh
-radar_zoom = 2            # 0 = 960 km wide, each step halves the ground distance per cell (max 5)
-radar_loop = true
-map = "full"              # off | coast | borders | full (map underlay style)
-radar_product = "composite" # composite | rain | snow
-anim_speed = "normal"     # slow | normal | fast
-theme = "amber"           # amber | green phosphor
-official_first = true     # official sources first; third-party is cross-check and fallback
-sweep = true              # radar scope sweep animation
-mouse = true              # capture mouse events (SGR mode); keyboard always works
-
-[[locations]]
-name = "Winnipeg"
-region = "Manitoba"
-country = "Canada"
-country_code = "CA"
-latitude = 49.8951
-longitude = -97.1384
-timezone = "America/Winnipeg"
-home = true
-
-[ai]
-backend = "auto"                    # auto | rules | model
-base_url = "http://127.0.0.1:11434/v1"
-model = ""                          # e.g. "llama3.2"; empty = rule-based only
-api_key_env = "WEATHER_TUI_AI_KEY"  # optional, for hosted OpenAI-compatible endpoints
-timeout_secs = 25
-```
-
-Cache: `~/.cache/weather-tui/` (override with `WEATHER_TUI_CACHE`). `--no-ai`
-disables the model for one run without touching the config file.
-
-## Architecture
-
-```
-src/
-  main.rs          entry point: CLI, first-run/--locate detection, TUI event loop
-                   with mouse capture + signals, async workers, radar worker
-                   (GeoMet first, RainViewer fallback), --print
-  app.rs           state machine: tabs, keys, mouse handling, dropdowns, hit targets,
-                   context menus, rename/add input, point forecast popup, drag/pin,
-                   history and previous-sample tracking
-  locate.rs        IP geolocation (ipapi.co, ipinfo.io), timezone -> nearest city,
-                   Winnipeg fallback, apply to config
-  dropdown.rs      dropdown kinds, entries, current values, key map
-  mapdata.rs       embedded Natural Earth vectors -> dim character underlay
-  theme.rs         amber and green phosphor palettes + reusable styles
-  tactical.rs      station ID, Maidenhead grid ref, coordinate/clock formatting
-  hits.rs          HitMap: every clickable rect with its HitTarget, z-ordered
-  clipboard.rs     OSC 52 clipboard escape (no external crate)
-  ui/mod.rs        all ratatui drawing (tactical console), wide/narrow/tiny layouts,
-                   controls strip, dropdowns, map underlay, legend
-  config.rs        config.toml load/save, saved locations, theme/map/product/speed
-  units.rs         unit system choice + formatting, compass words
-  wmo.rs           WMO weather code -> text and single-width glyph
-  cache.rs         JSON disk cache with TTL and stale fallback
-  sources/
-    mod.rs         tier/source metadata, official-first chain, per-source cache
-    eccc.rs        ECCC citypage client + parser
-    nws.rs         NWS points/hourly/gridpoint/observation client + parser
-    radar_eccc.rs  GeoMet WMS radar client, rain+snow composite, sampling
-  crosscheck.rs    field-by-field comparison, thresholds, confidence + reasons,
-                   freshness penalties, trust policy
-  api/
-    open_meteo.rs  forecast + geocoding client and parser
-    alerts.rs      NWS and ECCC clients, parsers, point-in-polygon filter,
-                   ranking, ending-time phrases, plain-language meaning
-    rainviewer.rs  radar index, PNG tile decode -> RGBA
-  radar.rs         Web Mercator sampling onto a 96x26 grid, level classification,
-                   coverage %, cell<->lat/lon, motion estimate, track/ETA math,
-                   nowcast confidence, GeoMet RGB classification
-  ai/
-    tools.rs       tool registry: 9 tools incl. changes, trends and cross-check
-    rules.rs       deterministic engine: headline, changes, history, next 12h,
-                   commute, flags, radar hint, cross-check lines
-    history.rs     per-location refresh history and trend detection
-    backend.rs     ModelBackend trait + OpenAI-compatible HTTP backend
-    mod.rs         Intelligence: rules first, optional model narration, validation
-```
-
-### Concurrency model
-
-One tokio runtime, one UI loop. Blocking terminal input runs on its own OS
-thread and forwards key, mouse and resize events into an unbounded channel.
-Network work is split into independent tasks reporting through the same
-channel:
-
-* **Weather refresh task** - one per refresh/location change; result carries
-  `(loc_key, seq)` and is dropped if the user already moved on. It fetches the
-  whole source chain (official + Open-Meteo) and alerts.
-* **Radar worker** - owns the tile cache and radar index, receives the latest
-  view over a `watch` channel, tries GeoMet official frames first, then
-  RainViewer, computes the radar coverage cross-check, samples frames and
-  sends them back. Animation is an index tick in the UI loop.
-* **Point forecast task** - right-click "Forecast at this point" fetches the
-  source chain for the clicked coordinates and fills the popup.
-* **Model task** - runs only when a model is configured. Rule briefing shows
-  immediately; the model rewrite replaces it when it arrives. Stale results
-  for an old location/sequence are ignored.
-
-### Drawing, hit map and mouse
-
-`ui::draw(f, &mut App)` is split: the draw builds a local `HitMap` of every
-clickable rect (tabs, rows, panels, controls, dropdown rows, radar cells, menu
-items, popups) with the topmost target winning, then stores it on `app.hits`
-together with the current `RadarGeom` (grid origin, visible cols/rows,
-offsets). `App::handle_mouse` turns a crossterm `MouseEvent` into hover, click,
-context menu, drag or scroll actions using that map, so a click always matches
-exactly what was last drawn. Dropdowns and context menus are drawn last and
-register their items last, so their clicks win over whatever is underneath.
-The same `open_menu` / `run_menu_action` path is used by right-click and by
-the keyboard menu (`↑`/`↓`/`Enter`/`Esc`).
-
-Terminal restoration: `ratatui::init()` + `EnableMouseCapture` on entry,
-`DisableMouseCapture` + `ratatui::restore()` on all exits, a panic hook that
-disables mouse capture, shows the cursor and leaves the alternate screen, and
-tokio signal handlers for SIGTERM/SIGHUP/SIGINT that set quit and break the
-loop through the normal restore path.
-
-### Radar rendering
-
-* View = center lat/lon + zoom. One terminal cell = `10 / 2^zoom` km on the
-  ground, drawn as two half-block pixels (`▀`) with true-colour foreground and
-  background.
-* Map underlay comes from the embedded Natural Earth data, projected to the
-  same grid and drawn in dim colours before the echo. City labels and markers
-  draw after the echo so they stay visible.
-* GeoMet frames are sampled from WMS GetMap responses for the visible bounding
-  box (single LAYER per request, rain and snow composited); frame times sit on
-  the 6-minute product grid and animation steps every 12 minutes so every
-  frame time stays valid. RainViewer frames sample tiles the same way as pass 1.
-* Scope chrome: boxed frame with title, bearing ticks on the top border, N/E/S/W
-  on the border edges, range rings, centre cross, blinking sweep wedge
-  (`app.sweep_deg` advances on the UI tick), location marker `◉`, pin marker
-  `◆`, hover marker `┼` (markers override echo cells so they remain visible).
-  The legend shows intensity classes and colours, the range scale in km and the
-  frame time.
-* **Motion**: intensity grid binned to 24x12 and matched against the previous
-  frame over ±4 bins; centroid + velocity gives direction, speed, track class
-  (`likely`, `possible`, `unlikely`), ETA and a nowcast confidence score with
-  reasons.
-* **Levels** (light..very heavy) are approximate (GeoMet RGB classes or
-  RainViewer alpha bands + warm-colour boost). Use the picture for truth; the
-  text summary is a guide.
-
-## Tests
+You need Rust and Cargo (edition 2021). Python 3 is needed only for the PTY
+test. The firmware also needs PlatformIO (see below).
 
 ```bash
-cargo test                     # 174 lib + 3 pipeline + 1 PTY test = 178
-python3 tests/pty_mouse.py     # run the PTY scenario directly (needs python3)
+cargo build --release
+
+./target/release/weather-tui --version     # prints: weatherdeck 0.0.1
+./target/release/weather-tui               # auto-detects the place on first run
+./target/release/weather-tui "Brandon"     # geocode, save and open a place
+./target/release/weather-tui --locate      # detect the machine location again
+./target/release/weather-tui --print       # text report, no TUI
+./target/release/weather-tui --serve       # bedside display server, port 8765
+./target/release/weather-tui --help
 ```
 
-Coverage includes:
+Useful options: `--config <PATH>` uses another config file, `--no-ai` forces
+the rule-based engine for one run, `--port <PORT>` changes the `--serve`
+port. You can also use `cargo run --release -- <args>`.
 
-* parsing of captured API fixtures (Open-Meteo forecast + geocoding, NWS
-  alerts and forecast/observations, ECCC alerts, ECCC Winnipeg citypage),
-  point-in-polygon filtering, GeoMet WMS URL/time-grid/sampling/RGB classes,
-  PNG tile decoding, RainViewer index parsing, cache TTL/stale fallback, WMO
-  codes, unit formatting, source metadata/tier labels;
-* location detection: source order and labels, timezone fallback, Winnipeg
-  fallback note, apply-to-config keeps saved stations and marks the home
-  station (`--locate` also checked by hand against the live service);
-* source comparison: agreeing sources -> HIGH 100, one or two disagreements ->
-  MEDIUM, many -> LOW, stale official loses to fresh third-party, missing
-  fields are not disagreements, radar coverage comparison, real ECCC vs
-  Open-Meteo disagreement fixture, mixed-tier selection, freshness penalties
-  and reasons;
-* AI: history record/trend, change notes, alert ranking and ending-time
-  phrases, alert meaning, nowcast confidence, tool registry consistency and
-  outputs, rule briefing sections, model reply parsing, model
-  failure/invalid-JSON fallback, model changes/history fallback;
-* hit map z-order, rect lookup and radar geometry round trip; station ID,
-  Maidenhead locator, UTC/local clocks with half-hour offsets; amber/green
-  palettes; OSC 52 base64 wrapping;
-* UI with ratatui `TestBackend` built from synthetic chain + radar data:
-  wide/medium/narrow/tiny layouts at five terminal sizes for every tab,
-  loading/error states, tab clicks, hourly/daily/alert-row clicks, location
-  picker mouse add/switch/rename/remove, hover highlight, radar cell click +
-  pin readout, right-click context menus on every panel with action execution,
-  menu clamped on screen and hover-select, wheel zoom, drag pan, theme toggle,
-  point forecast popup, help manual, controls strip, dropdown keyboard/mouse/
-  right-click interaction, map underlay rendering, alert meaning and refresh
-  change/history sections;
-* **PTY test** (`tests/pty_mouse.rs` + `tests/pty_mouse.py`): runs the real
-  binary in a 124x38 pseudo-terminal and injects real SGR mouse escape
-  sequences (`\x1b[<0;x;yM` left, `\x1b[<2;x;yM` right, `\x1b[<32;x;yM` drag,
-  `\x1b[<64/65;x;yM` wheel, `\x1b[<35;x;yM` hover) plus `q` and SIGTERM. A
-  small ANSI screen model locates labels on the rendered grid; the test checks
-  mouse capture enabled (`?1006h`/`?1000h`/`?1003h`), tab switching, hover
-  crosshair, radar context menu action, pin readout, wheel zoom, drag pan,
-  context menus on dashboard/help panels, dropdowns opened by left click,
-  right click and keyboard with a real pick, outside-click closing, clean exit
-  codes and terminal restore (`?1006l`/`?1000l`/`?1049l`/`?25h`).
+Run the tests on the current tree:
 
-## Open items
+```bash
+cargo test
+python3 tests/pty_mouse.py    # optional direct PTY run; WEATHER_TUI_BIN overrides the binary
+```
 
-* NWS radar is not used: the `api.weather.gov` radar stations return a
-  greyscale basemap + separate layer products that did not fit the character
-  scope cleanly, so ECCC GeoMet is the official radar and RainViewer is the
-  fallback.
-* GeoMet radar frames are not disk-cached (fetched fresh per rebuild); the
-  RainViewer index is disk-cached and tiles are memory-cached.
-* ECCC citypage hourly data has no precipitation amounts (shows `-`), so the
-  current-precip and 12h rain/snow cross-check fields are N/A for CA when ECCC
-  is primary; the app flags them as N/A rather than as disagreements.
-* Radar intensity classes are heuristic (GeoMet RGB classes or RainViewer
-  alpha bands + warm-colour boost); snow vs rain from RainViewer is a colour
-  heuristic.
-* The map underlay is Natural Earth 1:50m: good for coastlines, borders and
-  lakes, but no street-level detail. City labels are the built-in major-city
-  list, not a live gazetteer.
-* Alerts only cover US (NWS) and Canada (ECCC).
-* IP geolocation needs network for the first two steps; without it the
-  timezone/city fallback still works, and Winnipeg remains the final fallback.
-* OSC 52 clipboard copy depends on terminal support; it silently does nothing
-  in terminals that block clipboard escapes.
-* The model backend is narration-only; it never computes the cross-check. A
-  native tool-calling loop was left out on purpose.
-* RainViewer's free public API is fine for personal use; check its terms
-  before heavy or commercial use.
+`cargo test` covers the library (199 tests), the mDNS test (1), the pipeline
+tests (3), the PTY mouse test (1) and the bedside server tests (7): 211 tests
+in total. The PTY test boots the real binary in a pseudo-terminal and injects
+mouse and key escape sequences.
+
+## Bedside display server (`--serve`)
+
+`weather-tui --serve` starts a small HTTP server on all network interfaces,
+port 8765 by default. It uses plain HTTP with no TLS, so keep it on a trusted
+local network only. It uses the same forecast fetch, disk cache and radar
+source as the TUI.
+
+| Endpoint | Returns |
+| --- | --- |
+| `GET /api/state` | JSON: location, units, server time/date, current conditions, hourly for the rest of today (up to 24 rows), 7-day forecast, source tag and a `stale` flag. About 2 to 4 KB. |
+| `GET /api/radar` | JSON: image size, format, frame count, per-frame times, refresh interval, generation time and error if any. |
+| `GET /api/radar/frame/<i>` | One pre-rendered 288x144 radar frame: header, RGB565 palette and 8-bit palette indices. |
+
+Shortened `/api/state` example:
+
+```json
+{
+  "version": 1,
+  "location": "Winnipeg, Manitoba",
+  "units": {"system":"metric","temp":"°C","wind":"km/h","precip":"mm","snow":"cm","distance":"km"},
+  "time": {"unix":1798109733,"iso":"2026-12-24T08:15:33-06:00","date":"2026-12-24","time":"08:15","weekday":"Thu","tz":"America/Winnipeg","utc_offset_seconds":-21600},
+  "current": {"temp":-12.0,"feels":-18.0,"condition":"Slight snow","code":71,"is_day":false,"humidity":82.0,"wind":14.0,"wind_dir":"NW"},
+  "hourly": [{"time":"09:00","temp":-12.0,"feels":-18.0,"code":71,"condition":"Slight snow","pop":40.0}],
+  "daily": [{"date":"2026-12-24","weekday":"Thu","hi":-8.0,"lo":-19.0,"code":71,"condition":"Slight snow"}],
+  "source": "ECCC·OFF",
+  "stale": false
+}
+```
+
+Radar frames are 288x144 pixels. The last 8 frames are kept in memory and
+refreshed every `radar_refresh_secs` (default 300 s). Each frame is 41528
+bytes, little endian: magic `BRD1` (4), version 1 (1), format 1 for 8-bit
+palette index (1), width 288 (2), height 144 (2), frame index (1), frame
+count (1), frame Unix time (4), generated Unix time (4), palette count 17
+(2), 17 RGB565 colours (34), then 288x144 palette indices row-major (41472).
+Palette slots are: 0 background, 1 water, 2 admin line, 3 coast, 4 border,
+5 city dot, 6 location marker, 7-11 rain levels 1-5, 12-16 snow levels 1-5.
+Echo sits over the map; the location marker sits on top.
+
+The server announces itself with mDNS as service `_weather-tui._tcp.local.`,
+instance `Weather TUI`, host `weather-tui.local.`, TXT `version=1` and the
+port. When the network is down, the server keeps serving cached state and
+sets `stale` in `/api/state`.
+
+## Bedside display firmware
+
+The firmware lives in `firmware/bedside/`. It targets the Freenove FNK0103B
+(and FNK0114B) board: ESP32-WROOM-32E, 4 MB flash, no PSRAM, 2.8 inch ST7789
+panel used in landscape at 320x240, XPT2046 resistive touch, and a CH340 USB
+serial chip for power and flashing.
+
+Install PlatformIO Core so that `pio` is on your PATH (for example
+`pip install platformio`). Build and flash from the repository root:
+
+```bash
+# real app (default environment)
+pio run -d firmware/bedside
+pio run -d firmware/bedside -t upload --upload-port /dev/ttyUSB0
+
+# static test screen (rotation, scale and colour check)
+pio run -d firmware/bedside -e test
+pio run -d firmware/bedside -e test -t upload --upload-port /dev/ttyUSB0
+
+# serial log
+pio device monitor -b 115200
+```
+
+Use the serial port that exists on your machine if it is not `/dev/ttyUSB0`.
+The first build downloads the `TFT_eSPI` library.
+
+### First-time WiFi and server setup
+
+No WiFi name, password or server address is compiled into the firmware.
+They are stored in the board's NVS flash and set from a phone.
+
+1. On first boot, or when the saved WiFi does not connect, the board starts
+   an open setup access point named **Bedside-Setup**.
+2. Join **Bedside-Setup** on your phone.
+3. Open `http://192.168.4.1` in the phone browser.
+4. Enter your WiFi name, WiFi password and screen brightness. That is all:
+   the board finds the weather app on the same network by itself. A server
+   address is only needed if discovery fails; it sits behind the collapsed
+   "Advanced: set server address by hand" line.
+5. Tap **Save**. The board saves the settings and reboots into the app.
+
+Start `weather-tui --serve` on a PC on the same local network first. The
+board finds it in this order: saved address in NVS, mDNS browse for
+`_weather-tui._tcp`, then a /24 subnet scan on TCP 8765. The found address is
+saved and shown on the settings page. If nothing is found, the board shows
+WAITING FOR SERVER and retries every 30 s.
+
+### Screen, settings and offline behaviour
+
+The board has tabs **NOW / RADAR / HOURLY / WEEKLY** and a **WIFI** settings
+screen. It fetches `/api/state` every 60 s, detects new radar frames from
+`/api/radar`, stores frames in LittleFS (up to 8) and loops them at 600 ms
+per frame. Open `http://<board-ip>/` from a phone or PC on the same network
+to change WiFi, brightness, or the server address without reflashing. Touch
+calibration is under **CAL** on the WIFI screen. When the link drops, the
+last data stays on screen with a red **LINK LOST** marker; with no data yet
+it shows **WAITING FOR SERVER**.
+
+The firmware README has pin settings, touch calibration notes and memory
+details. Vendor files and the stock flash backup are not in this repository;
+keep them on your own PC if you want a backup.
+
+## Case files (`hardware/case/`)
+
+The case is a two-part 3D print for the Freenove 2.8 inch board in landscape.
+Assembled size is 91.4 x 55.4 x 15.9 mm.
+
+| File | What it is |
+| --- | --- |
+| `freenove_face.stl` | Face, bezel down on the print bed |
+| `freenove_back_cover.stl` | Back cover, outer back down on the print bed |
+| `freenove_weather_case.3mf` | Both parts as two named objects, in millimetres |
+| `README.md` | Print notes, hardware list and assembly steps |
+
+Use the STL files one part per slicer job, or the 3MF to open both parts at
+once. Only the Face and Back Cover are in these files: no Freenove board
+model, STEP file, screws or reference bodies are included. Print in PETG or
+PLA with a 0.4 mm nozzle, 0.2 mm layers, 3 walls and 20 % infill. You also
+need 4 x M3 x 12 mm button-head screws and 4 x M3 heat-set inserts. See
+[`hardware/case/README.md`](hardware/case/README.md) for the full settings
+and assembly order.
+
+## Configuration and cache
+
+- Config: `~/.config/weather-tui/config.toml`. Override with `--config <PATH>`
+  or `WEATHER_TUI_CONFIG`.
+- Cache: `~/.cache/weather-tui/`. Override with `WEATHER_TUI_CACHE`.
+- Watch log: `~/.cache/weather-tui/notify.log`.
+- Example config: [`config.example.toml`](config.example.toml) with placeholder
+  values. Copy it and edit the place, units, refresh time, watch rules and
+  optional model settings.
+
+On first run the app auto-detects the place (IP lookup, then timezone
+fallback, then Winnipeg as the final fallback). Saved locations, the last
+used place, the export folder and watch rules are stored in the config.
+The cache keeps weather, alerts, AQHI, radar index and refresh history, so the
+app keeps showing the last good data with a `CACHED` marker when the network
+is down.
+
+The optional model backend uses an OpenAI-compatible HTTP endpoint (for
+example a local Ollama server). Set `model` and, if needed, the environment
+variable named by `api_key_env` (default `WEATHER_TUI_AI_KEY`). Keep keys in
+the environment, never in the config file or the repository. The model only
+writes narration; it never computes the cross-check. `--no-ai` forces the
+rule-based engine.
+
+## Limits
+
+- AQHI comes from ECCC and covers Canadian points only. Elsewhere the field
+  shows `n/a`.
+- Alerts cover Canada (ECCC) and the United States (NWS) only.
+- ECCC citypage has no visibility, UV, yesterday daily data or daily rain/snow
+  totals. For those derived extras the app falls back to the Open-Meteo
+  cross-check payload. Primary current values stay official, and the Sources
+  tab names each origin.
+- Open-Meteo sunrise/sunset can differ from ECCC by an hour; official sun
+  times win when present.
+- Radar frames are kept in memory on the server, not fully disk-cached. On a
+  cold offline start the forecast and alerts come from cache, but radar waits
+  for the network. RainViewer snow/rain detection is a colour heuristic, and
+  radar intensity classes are approximate.
+- The map underlay uses Natural Earth 1:50m data. It shows coastlines,
+  borders, lakes and major cities, not street-level detail.
+- Saved watch hits are local only: banner, `notify.log` and terminal bell. No
+  phone push. A rule re-arms after its condition clears and is checked on
+  refresh.
+- Location detection needs network for the IP lookup; without it the timezone
+  and city fallback still works, with Winnipeg as the final fallback.
+- Clipboard copy uses OSC 52, which depends on terminal support. Export writes
+  text or HTML to a folder that must be writable.
+- IP geolocation and geocoding use Open-Meteo and ipapi/ipinfo free services;
+  check their terms for heavy use. RainViewer's free public API is for
+  personal use; check its terms before commercial or heavy use.
+- The rooted `case/` working folder, PlatformIO build output, local configs,
+  caches, backups and vendor files are not part of the repository.
+
+## Licence
+
+MIT Licence, copyright (c) 2026 Josh Lynes. The same MIT Licence applies to
+the Rust code, documentation and the case files in `hardware/case/`. See
+[`LICENSE`](LICENSE).
+
+Third-party names and services (Environment Canada, NWS, Open-Meteo,
+RainViewer, Freenove) belong to their owners. No vendor files are included.

@@ -1,1 +1,55 @@
-target/
+# Rust build output
+/target/
+**/*.rs.bk
+
+# PlatformIO / firmware build output
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Python
+__pycache__/
+*.pyc
+
+# Local config, cache and runtime files
+config.toml
+config.*.toml
+!config.example.toml
+cache/
+.cache/
+notify.log
+*.log
+
+# Secrets and tokens
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.toml
+
+# Local backups, vendor reference files and private working copies
+/case/
+/backup/
+/backups/
+*.bak
+*.backup
+*.orig
+stock-flash*.bin
+*.step
+*.stp
+firmware/bedside/reference/*
+!firmware/bedside/reference/README.md
+
+# Local export files
+/exports/
+weather-*.txt
+weather-*.html
+
+# Editor, OS and tool folders
+.freebuff/
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

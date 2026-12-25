@@ -12,11 +12,7 @@ pub mod rainviewer;
 
 use std::time::Duration;
 
-pub const USER_AGENT: &str = concat!(
-    "weather-tui/",
-    env!("CARGO_PKG_VERSION"),
-    " (terminal weather app; https://github.com/local/weather-tui)"
-);
+pub const USER_AGENT: &str = concat!("weatherdeck/", env!("CARGO_PKG_VERSION"), " (terminal weather app)");
 
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()

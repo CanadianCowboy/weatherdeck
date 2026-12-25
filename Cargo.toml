@@ -1,8 +1,8 @@
 [package]
 name = "weather-tui"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2021"
-description = "Terminal weather app with live radar and a built-in rules/model intelligence layer"
+description = "WeatherDeck: terminal weather console, bedside display server and ESP32 dashboard"
 license = "MIT"
 
 [dependencies]

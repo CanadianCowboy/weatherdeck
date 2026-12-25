@@ -98,7 +98,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 return Ok(None);
             }
             "-V" | "--version" => {
-                println!("weather-tui {}", env!("CARGO_PKG_VERSION"));
+                println!("weatherdeck {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             "--print" => args.print = true,

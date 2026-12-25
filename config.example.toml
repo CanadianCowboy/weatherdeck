@@ -1,0 +1,58 @@
+# WeatherDeck example config.
+# Copy this file to ~/.config/weather-tui/config.toml, or pass it with
+# --config <PATH>. Replace the placeholder location values with your place.
+
+units = "auto"            # auto | metric | imperial
+refresh_secs = 600        # weather refresh, 30..86400
+radar_refresh_secs = 300  # radar refresh, 60..86400
+radar_zoom = 2            # 0 = wide view, 5 = close view
+radar_loop = true
+map = "full"              # off | coast | borders | full
+radar_product = "composite" # composite | rain | snow
+anim_speed = "normal"     # slow | normal | fast
+theme = "amber"           # amber | green
+official_first = true     # official sources first; third-party is cross-check and fallback
+mouse = true              # capture mouse events; the keyboard always works
+last_location = ""        # filled in by the app
+export_dir = ""           # folder for exports; empty = home folder
+
+# Example saved location. Replace ALL placeholders before use.
+[[locations]]
+name = "Your City"
+region = "Your Province or State"
+country = "Your Country"
+country_code = "CA"       # CA or US for official alerts
+latitude = 0.0
+longitude = 0.0
+timezone = "UTC"
+home = true
+
+# Personal watch rules. Remove or edit these entries as you like.
+[[watch]]
+kind = "frost"
+threshold = 0.0           # degrees Celsius
+enabled = true
+
+[[watch]]
+kind = "wind"
+threshold = 50.0          # km/h
+enabled = true
+
+[[watch]]
+kind = "rain_snow"
+threshold = 3.0           # hours
+enabled = true
+
+[[watch]]
+kind = "temp_drop"
+threshold = 8.0           # degrees Celsius
+enabled = true
+
+# Optional OpenAI-compatible model for narration only. It never computes the
+# cross-check. Keep the API key in an environment variable, not in this file.
+[ai]
+backend = "auto"          # auto | rules | model
+base_url = "http://127.0.0.1:11434/v1"
+model = ""                # empty = rule-based only
+api_key_env = "WEATHER_TUI_AI_KEY"
+timeout_secs = 25

@@ -1,6 +1,6 @@
 [package]
 name = "weather-tui"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 description = "WeatherDeck: terminal weather console, bedside display server and ESP32 dashboard"
 license = "MIT"

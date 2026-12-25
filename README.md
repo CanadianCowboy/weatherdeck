@@ -13,7 +13,7 @@ WeatherDeck is a weather app that runs in two places. In the terminal it is a fu
 
 The app uses free, key-less public weather services. Official sources come first: Environment and Climate Change Canada (ECCC) and the US National Weather Service (NWS). Open-Meteo and RainViewer are always fetched as a second source for field-by-field cross-checks and as fallback. There is no chat UI, no API key to sign up for, and no paid service. When the network drops, the app keeps showing the last good cached data.
 
-The release name is WeatherDeck. The built command is `weather-tui`, the original project name. The current version is `0.0.1`.
+The release name is WeatherDeck. The built command is `weather-tui`, the original project name. The current version is `0.0.2`.
 
 ## Features
 
@@ -37,7 +37,7 @@ The release name is WeatherDeck. The built command is `weather-tui`, the origina
 
 ```bash
 cargo build --release
-./target/release/weather-tui --version     # prints: weatherdeck 0.0.1
+./target/release/weather-tui --version     # prints: weatherdeck 0.0.2
 ./target/release/weather-tui               # auto-detects the place on first run
 ```
 
@@ -220,13 +220,13 @@ The optional model backend uses an OpenAI-compatible HTTP endpoint, for example 
 
 ## Version and licence
 
-- Version: `0.0.1`. Run `./target/release/weather-tui --version` to print `weatherdeck 0.0.1`. See [`CHANGELOG.md`](CHANGELOG.md).
+- Version: `0.0.2`. Run `./target/release/weather-tui --version` to print `weatherdeck 0.0.2`. See [`CHANGELOG.md`](CHANGELOG.md).
 - Licence: MIT, copyright (c) 2026 Josh Lynes. The same MIT Licence covers the Rust code, documentation and the case files in [`hardware/case/`](hardware/case/). See [`LICENSE`](LICENSE).
 - Third-party names and services belong to their owners. No vendor files or stock firmware backups are included in this repository.
 
 ## Roadmap
 
-- Publish the public `weatherdeck` repository, tag `0.0.1`, and attach prebuilt Linux release binaries.
+- Publish the public `weatherdeck` repository, tag `0.0.2`, and attach prebuilt Linux release binaries.
 - Add a CI workflow that builds and runs the tests on every push, then show its status badge.
 - Cache radar frames on disk so a cold offline start can show radar too.
 - Add more official source coverage where licence terms allow, and air quality data outside Canada.

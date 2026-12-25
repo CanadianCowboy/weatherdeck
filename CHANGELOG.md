@@ -5,7 +5,9 @@ All notable changes to WeatherDeck are recorded here. The project uses
 
 ## [Unreleased]
 
-### Added
+## [0.0.2] - 2026-12-25
+
+### Fixed
 
 - Radar map underlay now draws Natural Earth 1:10m roads (denser at closer
   zoom) and ETOPO 2022 shaded terrain relief, embedded offline with no API

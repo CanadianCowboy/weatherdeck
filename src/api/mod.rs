@@ -6,6 +6,7 @@
 //! * RainViewer (`api.rainviewer.com`) - radar frame index and PNG tiles.
 
 pub mod alerts;
+pub mod aqhi;
 pub mod open_meteo;
 pub mod rainviewer;
 

@@ -132,6 +132,13 @@ pub fn parse_citypage_props(props: &Value, lat: f64, lon: f64, tz_name: &str, fe
     let local_hour = cond_local.format("%H").to_string().parse::<u32>().unwrap_or(12);
     let is_day = (7..19).contains(&local_hour);
 
+    let page_name = at(props, &["name", "en"]).and_then(|v| v.as_str()).unwrap_or("ECCC citypage");
+    let page_id = props.get("identifier").and_then(|v| v.as_str()).unwrap_or("");
+    let origin = if page_id.is_empty() {
+        page_name.to_string()
+    } else {
+        format!("{page_name} citypage {page_id}")
+    };
     let current = CurrentWeather {
         time: cond_local,
         temp_c,
@@ -273,6 +280,7 @@ pub fn parse_citypage_props(props: &Value, lat: f64, lon: f64, tz_name: &str, fe
         current,
         hourly,
         daily,
+        origin,
         now_idx,
         fetched_at,
     })
@@ -348,6 +356,9 @@ mod tests {
         assert!((w.current.pressure_hpa.unwrap() - 1005.0).abs() < 0.01);
         // 11:00Z in Winnipeg (CST) is 05:00 local.
         assert_eq!(w.current.time.format("%Y-%m-%d %H:%M").to_string(), "2026-12-24 05:00");
+        // Provenance for the sources view names the city page.
+        assert!(w.origin.contains("Winnipeg citypage"), "{}", w.origin);
+        assert!(w.origin.contains("mb-38"), "{}", w.origin);
         assert_eq!(w.utc_offset_seconds, -6 * 3600);
         assert_eq!(w.hourly.len(), 24);
         assert_eq!(w.hourly[0].time.format("%Y-%m-%d %H:%M").to_string(), "2026-12-24 06:00");

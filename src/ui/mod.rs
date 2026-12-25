@@ -24,8 +24,10 @@ use crate::units::compass;
 use crate::wmo;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const WIDE_TABS: [&str; 5] = [" 1:DASH ", " 2:RADAR ", " 3:INTEL ", " 4:ALERT ", " 5:HELP "];
-const NARROW_TABS: [&str; 5] = ["1:DSH ", "2:RDR ", "3:INT ", "4:ALT ", "5:HLP "];
+const WIDE_TABS: [&str; 7] = [
+    " 1:DASH ", " 2:RADAR ", " 3:INTEL ", " 4:ALERT ", " 5:HELP ", " 6:OUTLK ", " 7:SRC   ",
+];
+const NARROW_TABS: [&str; 7] = ["1:DSH ", "2:RDR ", "3:INT ", "4:ALT ", "5:HLP ", "6:OUT ", "7:SRC "];
 
 fn spinner(app: &App) -> &'static str {
     SPINNER[app.spinner % SPINNER.len()]
@@ -54,6 +56,17 @@ fn pad_line(s: &str, width: usize) -> String {
 
 fn txt(s: impl Into<String>, style: Style) -> Span<'static> {
     Span::styled(s.into(), style)
+}
+
+/// Severity colour for alert badges: extreme/emergency red banner, severe red text,
+/// moderate cyan, minor plain.
+fn severity_style(sev: &str, pal: &Palette) -> Style {
+    match sev.to_ascii_lowercase().as_str() {
+        "extreme" | "emergency" => pal.alert(),
+        "severe" => pal.warn_s(),
+        "moderate" => pal.accent_s(),
+        _ => pal.bright_s(),
+    }
 }
 
 fn conf_style(c: Confidence, pal: &Palette) -> Style {
@@ -195,9 +208,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let wide_header = area.width >= 100;
     let header_h: u16 = if wide_header { 4 } else { 5 };
     let controls_h: u16 = if area.height >= 12 { 1 } else { 0 };
+    let banner_h: u16 = if banner_active(app) { 1 } else { 0 };
     let chunks = Layout::vertical([
         Constraint::Length(header_h),
-        Constraint::Length(1),
+        Constraint::Length(banner_h),
         Constraint::Length(controls_h),
         Constraint::Min(1),
         Constraint::Length(1),
@@ -205,7 +219,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     .split(area);
 
     draw_header(f, app, chunks[0], &pal, &mut hits);
-    draw_banner(f, app, chunks[1], &pal, &mut hits);
+    if banner_h > 0 {
+        draw_banner(f, app, chunks[1], &pal, &mut hits);
+    }
     if controls_h > 0 {
         draw_controls(f, app, chunks[2], &pal, &mut hits);
     }
@@ -218,17 +234,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Briefing => draw_briefing(f, app, chunks[3], &pal, &mut hits),
         Tab::Alerts => draw_alerts(f, app, chunks[3], &pal, &mut hits),
         Tab::Help => draw_help(f, app, chunks[3], &pal, &mut hits),
+        Tab::Outlook => draw_outlook(f, app, chunks[3], &pal, &mut hits),
+        Tab::Sources => draw_sources_full(f, app, chunks[3], &pal, &mut hits),
     }
     draw_footer(f, app, chunks[4], &pal, &mut hits);
 
     // Overlays: location picker / input box, point forecast popup, context menu (last = topmost).
     match app.mode {
         InputMode::LocationPicker => draw_locations(f, app, area, &pal, &mut hits),
-        InputMode::AddLocation | InputMode::RenameLocation(_) => draw_input(f, app, area, &pal, &mut hits),
+        InputMode::AddLocation | InputMode::RenameLocation(_) | InputMode::ExportFolder => {
+            draw_input(f, app, area, &pal, &mut hits)
+        }
         InputMode::Normal => {}
     }
     if app.point.is_some() {
         draw_point(f, app, area, &pal, &mut hits);
+    }
+    if app.watch_open {
+        draw_watch(f, app, area, &pal, &mut hits);
     }
     if app.dropdown.is_some() && app.mode == InputMode::Normal {
         draw_dropdown(f, app, area, &pal, &mut hits);
@@ -356,6 +379,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut H
     f.render_widget(Paragraph::new(line).style(pal.base()), Rect::new(inner.x, row1, inner.width, 1));
 }
 
+/// The banner only takes a row when there is an official alert or a watch hit.
+fn banner_active(app: &App) -> bool {
+    !app.triggers.is_empty() || app.data.as_ref().map(|d| !d.alerts.is_empty()).unwrap_or(false)
+}
+
 fn draw_banner(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut HitMap) {
     if area.height == 0 {
         return;
@@ -366,7 +394,8 @@ fn draw_banner(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut H
         Some(a) => {
             let flash = app.spinner % 2 == 0;
             let style = if flash { pal.alert() } else { pal.alert_dim() };
-            let more = app.data.as_ref().map(|d| d.alerts.len().saturating_sub(1)).unwrap_or(0);
+            let more = app.data.as_ref().map(|d| d.alerts.len().saturating_sub(1)).unwrap_or(0)
+                + app.triggers.len();
             let mut text = format!(
                 " !! {} // {} // {} // EXP {} // SRC {} ",
                 a.severity.to_uppercase(),
@@ -382,17 +411,17 @@ fn draw_banner(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut H
             f.render_widget(Paragraph::new(Line::from(Span::styled(text, style))).style(style), area);
         }
         None => {
-            let msg = match app.data.as_ref() {
-                Some(d) => format!(
-                    " -- NO ACTIVE ALERTS -- {} ",
-                    d.alerts_note.clone().unwrap_or_else(|| "monitoring official feeds".into())
-                ),
-                None => " -- ALERT FEED STANDBY -- ".into(),
-            };
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(pad_line(&msg, area.width as usize), pal.dim_s()))).style(pal.base()),
-                area,
-            );
+            // No official alert: show the first personal watch hit in the banner.
+            let t = &app.triggers[0];
+            let flash = app.spinner % 2 == 0;
+            let style = if flash { pal.alert() } else { pal.alert_dim() };
+            let more = app.triggers.len().saturating_sub(1);
+            let mut text = format!(" !! MY WATCH // {} // {} ", t.title, t.detail.to_uppercase());
+            if more > 0 {
+                text.push_str(&format!("(+{more} MORE) "));
+            }
+            let text = pad_line(&text, area.width as usize);
+            f.render_widget(Paragraph::new(Line::from(Span::styled(text, style))).style(style), area);
         }
     }
 }
@@ -403,11 +432,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut H
     }
     hits.add(area, HitTarget::Panel(PanelKind::Status));
     let hints = match app.tab {
-        Tab::Dashboard => "1-5/TAB · L locations · S U M Y G F E pickers · ↑↓ hourly · R refresh · T theme · Q quit · R-click menu",
-        Tab::Radar => "1-5/TAB · S U M Y G F E pickers · click pin · drag pan · wheel zoom · SPACE loop · , . frames · +/- zoom · C center · Q quit",
-        Tab::Briefing => "1-5/TAB sections · ↑↓/wheel scroll · R-click copy · R refresh · L locations · Q quit",
-        Tab::Alerts => "1-5/TAB sections · Enter expand · ↑↓/wheel scroll · R-click menu · R refresh · L locations · Q quit",
-        Tab::Help => "1-5/TAB sections · ↑↓/wheel scroll · R refresh · L locations · Q quit",
+        Tab::Dashboard => "1-7/TAB · pickers S U M Y G F E I · W watches · X export · ↑↓ hourly · R refresh · T theme · Q quit · R-click menu",
+        Tab::Radar => "1-7/TAB · click timeline frame · click pin · drag pan · wheel zoom · SPACE loop · , . frames · +/- zoom · C center · Q quit",
+        Tab::Briefing => "1-7/TAB sections · ↑↓/wheel scroll · R-click copy · R refresh · L locations · Q quit",
+        Tab::Alerts => "1-7/TAB sections · Enter expand · ↑↓/wheel scroll · R-click menu · R refresh · L locations · Q quit",
+        Tab::Help => "1-7/TAB sections · ↑↓/wheel scroll · W watch rules · X export · R refresh · Q quit",
+        Tab::Outlook => "1-7/TAB sections · ↑↓/wheel scroll · W watch rules · X export · R refresh · R-click copy · Q quit",
+        Tab::Sources => "1-7/TAB sections · ↑↓/wheel scroll · X export · R refresh · R-click copy · Q quit",
     };
     let left = if app.status.is_empty() {
         vec![txt(format!(" {hints}"), pal.dim_s())]
@@ -460,11 +491,11 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mu
     let w = area.width;
     if w >= 112 {
         let cols = Layout::horizontal([Constraint::Percentage(46), Constraint::Percentage(54)]).split(area);
-        let left = Layout::vertical([Constraint::Length(8), Constraint::Min(6)]).split(cols[0]);
+        let left = Layout::vertical([Constraint::Length(10), Constraint::Min(6)]).split(cols[0]);
         draw_current(f, app, left[0], pal, hits);
         draw_hourly(f, app, left[1], pal, hits);
         let right = Layout::vertical([
-            Constraint::Length(8),
+            Constraint::Length(9),
             Constraint::Length(4),
             Constraint::Min(5),
             Constraint::Length(6),
@@ -477,7 +508,7 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mu
     } else if w >= 80 {
         if area.height >= 28 {
             let rows = Layout::vertical([
-                Constraint::Length(7),
+                Constraint::Length(9),
                 Constraint::Min(6),
                 Constraint::Min(5),
                 Constraint::Length(4),
@@ -488,13 +519,13 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mu
             draw_daily(f, app, rows[2], pal, hits);
             draw_intel(f, app, rows[3], pal, hits);
         } else {
-            let rows = Layout::vertical([Constraint::Length(6), Constraint::Min(4), Constraint::Min(3)]).split(area);
+            let rows = Layout::vertical([Constraint::Length(8), Constraint::Min(4), Constraint::Min(3)]).split(area);
             draw_current(f, app, rows[0], pal, hits);
             draw_hourly(f, app, rows[1], pal, hits);
             draw_daily(f, app, rows[2], pal, hits);
         }
     } else if area.height >= 14 {
-        let rows = Layout::vertical([Constraint::Length(5), Constraint::Min(3), Constraint::Min(3)]).split(area);
+        let rows = Layout::vertical([Constraint::Length(7), Constraint::Min(3), Constraint::Min(3)]).split(area);
         draw_current(f, app, rows[0], pal, hits);
         draw_hourly(f, app, rows[1], pal, hits);
         draw_daily(f, app, rows[2], pal, hits);
@@ -536,18 +567,69 @@ fn draw_current(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut 
         txt("  HUM ", pal.dim_s()),
         txt(c.humidity.map(|h| format!("{h:.0}%")).unwrap_or_else(|| "-".into()), pal.base()),
     ]));
+    let loc = app.active_location();
+    let trend = app.history.trend(&loc.key());
+    let (pdir, pdelta) = crate::outlook::pressure_trend(trend.as_ref());
+    let arrow = match pdir {
+        "rising" => "▲",
+        "falling" => "▼",
+        _ => "▬",
+    };
+    let pres_txt = match c.pressure_hpa {
+        Some(p) => format!(
+            "{}{}",
+            u.fmt_pressure(p),
+            pdelta.map(|d| format!(" {arrow}{d:+.1}")).unwrap_or_default()
+        ),
+        None => "-".into(),
+    };
+    let dew = c.humidity.and_then(|h| crate::outlook::dew_point_c(c.temp_c, h));
     lines.push(Line::from(vec![
-        txt("PRES ", pal.dim_s()),
-        txt(c.pressure_hpa.map(|p| u.fmt_pressure(p)).unwrap_or_else(|| "-".into()), pal.base()),
+        txt("DEW ", pal.dim_s()),
+        txt(dew.map(|v| u.fmt_temp(v)).unwrap_or_else(|| "-".into()), pal.base()),
+        txt("  PRES ", pal.dim_s()),
+        txt(pres_txt, pal.base()),
         txt("  CLOUD ", pal.dim_s()),
         txt(c.cloud_pct.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "-".into()), pal.base()),
         txt("  PRECIP ", pal.dim_s()),
         txt(u.fmt_precip(c.precip_mm), pal.base()),
-        txt("  OBS ", pal.dim_s()),
-        txt(format!("{} LCL · {}Z", c.time.format("%H:%M"), c.time.and_utc().format("%H:%M")), pal.base()),
     ]));
-    if d.weather_stale {
-        lines.push(Line::from(Span::styled("CACHED DATA — SOURCE STALE (offline fallback)", pal.warn_s())));
+    let rich = app.extras_weather().unwrap_or(&d.weather);
+    let vis = crate::outlook::visibility_m(rich);
+    let uv = crate::outlook::uv_now(rich);
+    let mut line4: Vec<Span<'static>> = vec![
+        txt("VIS ", pal.dim_s()),
+        txt(vis.map(|v| u.fmt_visibility(v)).unwrap_or_else(|| "-".into()), pal.base()),
+        txt("  UV ", pal.dim_s()),
+        txt(
+            uv.map(|v| format!("{v:.1} {}", crate::outlook::uv_label(v))).unwrap_or_else(|| "-".into()),
+            pal.base(),
+        ),
+        txt("  AQHI ", pal.dim_s()),
+    ];
+    if let Some(a) = &app.aqhi {
+        let (band, _) = crate::outlook::aqhi_category(a.value);
+        line4.push(txt(format!("{:.1} {band}", a.value), pal.base()));
+        line4.push(txt(format!(" · {}", truncate_chars(&a.station, 18)), pal.dim_s()));
+    } else if loc.country_code.eq_ignore_ascii_case("CA") {
+        line4.push(txt("-", pal.dim_s()));
+    } else {
+        line4.push(txt("n/a", pal.dim_s()));
+    }
+    lines.push(Line::from(line4));
+    if let Some(t) = d.weather.today() {
+        let (_, moon, glyph) = crate::outlook::moon_phase(t.date);
+        let sun = format!(
+            "SUN ↑{} ↓{} ",
+            crate::outlook::hhmm(&t.sunrise),
+            crate::outlook::hhmm(&t.sunset)
+        );
+        lines.push(Line::from(vec![
+            txt(sun, pal.dim_s()),
+            txt(format!("DAY {}", crate::outlook::day_length_text(t)), pal.base()),
+            txt("  MOON ", pal.dim_s()),
+            txt(format!("{glyph} {moon}"), pal.base()),
+        ]));
     }
     // Source chain: every source that answered, with tier badges, plus failures.
     let mut chain: Vec<Span<'static>> = vec![txt("CHAIN ", pal.dim_s())];
@@ -563,6 +645,24 @@ fn draw_current(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut 
         chain.push(txt(format!("PREF {}", p.tag()), pal.accent_s()));
     }
     lines.push(Line::from(chain));
+    // Freshness: always show the last good update time; warn when cached.
+    let upd = d.weather.unix_to_local(d.weather.fetched_at);
+    if d.weather_stale {
+        lines.push(Line::from(vec![
+            txt("CACHED ", pal.warn_s()),
+            txt(
+                format!("last good data {} {} LCL — network dropped", upd.format("%Y-%m-%d"), upd.format("%H:%M")),
+                pal.warn_s(),
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            txt("UPD ", pal.dim_s()),
+            txt(format!("{} LCL", upd.format("%H:%M")), pal.base()),
+            txt("  OBS ", pal.dim_s()),
+            txt(format!("{} LCL", c.time.format("%H:%M")), pal.base()),
+        ]));
+    }
     let para = Paragraph::new(Text::from(lines)).style(pal.base());
     f.render_widget(para, inner);
 }
@@ -689,7 +789,7 @@ fn draw_alerts_strip(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: 
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    if d.alerts.is_empty() {
+    if d.alerts.is_empty() && app.triggers.is_empty() {
         let mut lines = vec![Line::from(txt("No active alerts", pal.base()))];
         if let Some(n) = &d.alerts_note {
             lines.push(Line::from(txt(truncate_chars(n, inner.width as usize), pal.dim_s())));
@@ -697,6 +797,7 @@ fn draw_alerts_strip(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: 
         f.render_widget(Paragraph::new(Text::from(lines)).style(pal.base()), inner);
         return;
     }
+    let mut row_i = 0usize;
     for (i, a) in d.alerts.iter().take(inner.height as usize).enumerate() {
         let y = inner.y + i as u16;
         let style = if app.hover == Some(HitTarget::AlertRow(i)) {
@@ -714,6 +815,20 @@ fn draw_alerts_strip(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: 
         let row = Rect::new(inner.x, y, inner.width, 1);
         f.render_widget(Paragraph::new(line).style(pal.base()), row);
         hits.add(row, HitTarget::AlertRow(i));
+        row_i = i + 1;
+    }
+    for t in &app.triggers {
+        if row_i >= inner.height as usize {
+            break;
+        }
+        let y = inner.y + row_i as u16;
+        let line = Line::from(vec![
+            txt("[WATCH] ", pal.warn_s()),
+            txt(t.title.clone(), pal.base()),
+            txt(format!(" · {}", truncate_chars(&t.detail, inner.width.saturating_sub(28) as usize)), pal.dim_s()),
+        ]);
+        f.render_widget(Paragraph::new(line).style(pal.base()), Rect::new(inner.x, y, inner.width, 1));
+        row_i += 1;
     }
 }
 
@@ -797,18 +912,74 @@ fn draw_sources(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut 
 fn draw_radar(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut HitMap) -> Option<RadarGeom> {
     if area.width >= 112 {
         let cols = Layout::horizontal([Constraint::Percentage(64), Constraint::Percentage(36)]).split(area);
-        let geom = draw_radar_scope(f, app, cols[0], pal, hits);
+        let left = Layout::vertical([Constraint::Min(10), Constraint::Length(1)]).split(cols[0]);
+        let geom = draw_radar_scope(f, app, left[0], pal, hits);
+        draw_radar_timeline(f, app, left[1], pal, hits);
         let right = Layout::vertical([Constraint::Min(10), Constraint::Length(12)]).split(cols[1]);
         draw_radar_info(f, app, right[0], pal, hits);
         draw_xcheck_panel(f, app, right[1], pal, hits);
         geom
-    } else if area.height >= 11 {
-        let rows = Layout::vertical([Constraint::Percentage(55), Constraint::Min(4)]).split(area);
+    } else if area.height >= 12 {
+        let rows = Layout::vertical([Constraint::Min(8), Constraint::Length(1), Constraint::Min(4)]).split(area);
         let geom = draw_radar_scope(f, app, rows[0], pal, hits);
-        draw_radar_info(f, app, rows[1], pal, hits);
+        draw_radar_timeline(f, app, rows[1], pal, hits);
+        draw_radar_info(f, app, rows[2], pal, hits);
         geom
     } else {
         draw_radar_scope(f, app, area, pal, hits)
+    }
+}
+
+/// One-row frame scrubber: click a tick to jump to that radar frame.
+fn draw_radar_timeline(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut HitMap) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    hits.add(area, HitTarget::Panel(PanelKind::RadarTimeline));
+    f.render_widget(Block::default().style(pal.base()), area);
+    let n = app.radar.frames.len();
+    let label = " TIMELINE ";
+    if n == 0 {
+        let text = format!("{label}no frames yet — radar refresh with r");
+        f.render_widget(Paragraph::new(Line::from(txt(text, pal.dim_s()))).style(pal.base()), area);
+        return;
+    }
+    let cur = app.radar.index.min(n - 1);
+    let avail = area.width.saturating_sub(label.chars().count() as u16 + 16).max(1) as usize;
+    let visible = n.min(avail);
+    let start = if n > visible { cur.saturating_sub(visible / 2).min(n - visible) } else { 0 };
+    let mut spans: Vec<Span<'static>> = vec![txt(label, pal.dim_s())];
+    let mut ticks: Vec<(usize, u16)> = Vec::new();
+    for i in start..start + visible {
+        let forecast = app.radar.frames[i].is_forecast;
+        let glyph = if i == cur { "█" } else if forecast { "▯" } else { "▮" };
+        let style = if i == cur {
+            pal.sel()
+        } else if forecast {
+            pal.accent_s()
+        } else {
+            pal.base()
+        };
+        ticks.push((i, area.x + label.chars().count() as u16 + (i - start) as u16));
+        spans.push(txt(glyph, style));
+    }
+    let frame = &app.radar.frames[cur];
+    let time = tactical::fmt_local_hhmm(frame.time, &app.active_location().timezone);
+    spans.push(txt(
+        format!(
+            "  F{}/{} {} LCL{} · click tick",
+            cur + 1,
+            n,
+            time,
+            if frame.is_forecast { " FCST" } else { "" }
+        ),
+        pal.dim_s(),
+    ));
+    f.render_widget(Paragraph::new(Line::from(spans)).style(pal.base()), area);
+    for (i, x) in ticks {
+        if x < area.x + area.width {
+            hits.add(Rect::new(x, area.y, 1, 1), HitTarget::RadarFrame(i));
+        }
     }
 }
 
@@ -1202,6 +1373,489 @@ fn draw_radar_info(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &m
     f.render_widget(para, inner);
 }
 
+// ---------- Outlook, sources and watch overlays ----------
+
+fn outlook_sections(app: &App, pal: &Palette, width: usize) -> Vec<(&'static str, Vec<Line<'static>>)> {
+    let Some(d) = &app.data else { return Vec::new() };
+    let u = app.units();
+    let w = &d.weather;
+    let loc = app.active_location();
+    let c = &w.current;
+    // Derived fields (visibility, UV, past hours, yesterday) come from the
+    // official payload when it has them, else from the cross-check source.
+    let rich = app.extras_weather().unwrap_or(w);
+    let mut out: Vec<(&'static str, Vec<Line<'static>>)> = Vec::new();
+
+    // Wind compass.
+    let dial = crate::outlook::compass_dial(c.wind_dir_deg);
+    let (shift, diff) = crate::outlook::wind_shift(rich);
+    let mut wind: Vec<Line<'static>> = Vec::new();
+    for (i, row) in dial.iter().enumerate() {
+        let mut spans: Vec<Span<'static>> = vec![txt(format!(" {row}  "), pal.accent_s())];
+        match i {
+            1 => {
+                spans.push(txt("WIND ", pal.dim_s()));
+                spans.push(txt(
+                    format!("{} {:.0}°  {}", compass(c.wind_dir_deg), c.wind_dir_deg, u.fmt_wind(c.wind_kmh)),
+                    pal.bright_s(),
+                ));
+            }
+            2 => {
+                spans.push(txt("GUST ", pal.dim_s()));
+                spans.push(txt(c.gust_kmh.map(|g| u.fmt_wind(g)).unwrap_or_else(|| "-".into()), pal.base()));
+                spans.push(txt("  TURN ", pal.dim_s()));
+                spans.push(txt(diff.map(|v| format!("{v:+.0}°")).unwrap_or_else(|| "-".into()), pal.base()));
+            }
+            3 => {
+                spans.push(txt(
+                    truncate_chars(&format!("PAST 6H {shift}"), width.saturating_sub(16)),
+                    pal.base(),
+                ));
+            }
+            _ => {}
+        }
+        wind.push(Line::from(spans));
+    }
+    out.push(("WIND // COMPASS", wind));
+
+    // Hourly temperature curve and precipitation chance bars.
+    let hours = rich.next_hours(24);
+    let temps: Vec<f64> = hours.iter().map(|h| h.temp_c).collect();
+    let pops: Vec<Option<f64>> = hours.iter().map(|h| h.precip_prob).collect();
+    let finite: Vec<f64> = temps.iter().copied().filter(|v| v.is_finite()).collect();
+    let lo = finite.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let cw = width.saturating_sub(16).clamp(6, 24);
+    let range = if finite.is_empty() { "-".into() } else { format!("{} → {}", u.fmt_temp_short(lo), u.fmt_temp_short(hi)) };
+    let mut hourly: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            txt("TEMP  ", pal.dim_s()),
+            txt(crate::outlook::sparkline(&temps, cw), pal.bright_s()),
+            txt(format!("  {range}"), pal.base()),
+        ]),
+        Line::from(vec![
+            txt("      ", pal.dim_s()),
+            txt(crate::outlook::hour_axis(hours, cw), pal.dim_s()),
+        ]),
+        Line::from(vec![
+            txt("P%    ", pal.dim_s()),
+            txt(crate::outlook::precip_bars(&pops, cw), pal.accent_s()),
+        ]),
+        Line::from(vec![
+            txt("      ", pal.dim_s()),
+            txt(crate::outlook::hour_axis(hours, cw), pal.dim_s()),
+        ]),
+    ];
+    if let Some(h) = hours.iter().find(|h| h.snow_cm >= 0.05 || h.rain_mm >= 0.1 || h.precip_prob.unwrap_or(0.0) >= 50.0) {
+        let what = if h.snow_cm >= 0.05 {
+            format!("snow {}", u.fmt_snow(h.snow_cm))
+        } else if h.rain_mm >= 0.1 {
+            format!("rain {}", u.fmt_precip(h.rain_mm))
+        } else {
+            format!("P{:.0}%", h.precip_prob.unwrap_or(0.0))
+        };
+        hourly.push(Line::from(vec![
+            txt("NEXT PRECIP ", pal.dim_s()),
+            txt(format!("{} {what}", h.time.format("%H:%M")), pal.accent_s()),
+        ]));
+    } else {
+        hourly.push(Line::from(txt("Next 24h look dry.", pal.dim_s())));
+    }
+    out.push(("NEXT 24H // TEMP + PRECIP CHANCE", hourly));
+
+    // Seven day high/low range bars.
+    let days_owned = rich.upcoming_days();
+    let days: Vec<_> = days_owned.iter().take(7).copied().collect();
+    let (wlo, whi) = crate::outlook::week_bounds(&days);
+    let bar_w = width.saturating_sub(46).clamp(6, 20);
+    let mut weekly: Vec<Line<'static>> = Vec::new();
+    for (i, day) in days.iter().enumerate() {
+        let name = match i {
+            0 => "TODAY".to_string(),
+            1 => "TMRW".to_string(),
+            _ => day.date.format("%a").to_string().to_uppercase(),
+        };
+        let span = (whi - wlo).max(1e-9);
+        let a = (((day.tmin_c - wlo) / span) * bar_w as f64).round().clamp(0.0, bar_w as f64 - 1.0) as usize;
+        let b = (((day.tmax_c - wlo) / span) * bar_w as f64).round().clamp(0.0, bar_w as f64 - 1.0) as usize;
+        let (s, e) = if a <= b { (a, b) } else { (b, a) };
+        let bar: String = (0..bar_w).map(|k| if k >= s && k <= e { '█' } else { '·' }).collect();
+        let precip = if day.snow_sum_cm >= 0.05 {
+            u.fmt_snow(day.snow_sum_cm)
+        } else {
+            u.fmt_precip(day.rain_sum_mm)
+        };
+        weekly.push(Line::from(vec![
+            txt(format!("{name:<5} "), pal.base()),
+            txt(bar, pal.accent_s()),
+            txt(
+                format!(
+                    " {:>4}/{:<4} P{:.0}% {}",
+                    u.fmt_temp_short(day.tmax_c),
+                    u.fmt_temp_short(day.tmin_c),
+                    day.precip_prob_max.unwrap_or(0.0),
+                    precip
+                ),
+                pal.base(),
+            ),
+        ]));
+    }
+    out.push(("7-DAY // HI-LO RANGE + PRECIP", weekly));
+
+    // Precipitation totals.
+    let t = crate::outlook::totals(rich);
+    let totals = vec![
+        Line::from(vec![
+            txt("NEXT 24H   ", pal.dim_s()),
+            txt(format!("rain {}", u.fmt_precip(t.rain_24_mm)), pal.bright_s()),
+            txt(" · ", pal.dim_s()),
+            txt(format!("snow {}", u.fmt_snow(t.snow_24_cm)), pal.bright_s()),
+        ]),
+        Line::from(vec![
+            txt("NEXT 7 DAYS ", pal.dim_s()),
+            txt(format!("rain {}", u.fmt_precip(t.rain_7_mm)), pal.bright_s()),
+            txt(" · ", pal.dim_s()),
+            txt(format!("snow {}", u.fmt_snow(t.snow_7_cm)), pal.bright_s()),
+        ]),
+    ];
+    out.push(("PRECIP TOTALS", totals));
+
+    // Sun, moon, air quality and update time.
+    let mut sky: Vec<Line<'static>> = Vec::new();
+    // Official sunrise/sunset win when present; UV max comes from the richer payload.
+    let sun_day = w
+        .today()
+        .filter(|t| !t.sunrise.is_empty() && !t.sunset.is_empty())
+        .or_else(|| rich.today());
+    let uv_max = rich.today().and_then(|t| t.uv_max).or_else(|| w.today().and_then(|t| t.uv_max));
+    if let Some(today) = sun_day {
+        let (_, moon, glyph) = crate::outlook::moon_phase(today.date);
+        sky.push(Line::from(vec![
+            txt("SUNRISE ", pal.dim_s()),
+            txt(crate::outlook::hhmm(&today.sunrise), pal.bright_s()),
+            txt("  SUNSET ", pal.dim_s()),
+            txt(crate::outlook::hhmm(&today.sunset), pal.bright_s()),
+            txt("  DAY ", pal.dim_s()),
+            txt(crate::outlook::day_length_text(today), pal.base()),
+        ]));
+        sky.push(Line::from(vec![
+            txt("MOON ", pal.dim_s()),
+            txt(format!("{glyph} {moon}"), pal.base()),
+            txt("  UV MAX ", pal.dim_s()),
+            txt(
+                uv_max.map(|v| format!("{v:.1} ({})", crate::outlook::uv_label(v))).unwrap_or_else(|| "-".into()),
+                pal.base(),
+            ),
+        ]));
+    }
+    match (&app.aqhi, loc.country_code.eq_ignore_ascii_case("CA")) {
+        (Some(a), _) => {
+            let (band, meaning) = crate::outlook::aqhi_category(a.value);
+            sky.push(Line::from(vec![
+                txt("AQHI ", pal.dim_s()),
+                txt(format!("{:.1} {band} — {meaning}", a.value), pal.bright_s()),
+                txt(
+                    format!(" · {} · {}Z", a.station, a.observed.get(11..16).unwrap_or("-")),
+                    pal.dim_s(),
+                ),
+            ]));
+        }
+        (None, true) => sky.push(Line::from(vec![
+            txt("AQHI ", pal.dim_s()),
+            txt(app.aqhi_error.clone().unwrap_or_else(|| "no station nearby".into()), pal.dim_s()),
+        ])),
+        (None, false) => sky.push(Line::from(vec![
+            txt("AQHI ", pal.dim_s()),
+            txt("n/a outside Canada", pal.dim_s()),
+        ])),
+    }
+    let upd = w.unix_to_local(w.fetched_at);
+    sky.push(Line::from(vec![
+        txt("LAST GOOD ", pal.dim_s()),
+        txt(
+            if d.weather_stale {
+                format!("{} LCL — cached, network dropped", upd.format("%H:%M"))
+            } else {
+                format!("{} LCL", upd.format("%H:%M"))
+            },
+            if d.weather_stale { pal.warn_s() } else { pal.base() },
+        ),
+        txt(format!("  OBS {}", c.time.format("%H:%M")), pal.dim_s()),
+    ]));
+    out.push(("SUN // MOON // AIR // UPDATE", sky));
+
+    // Yesterday comparison.
+    let ytext = crate::outlook::yesterday_text(rich, &u);
+    let mut ylines: Vec<Line<'static>> = wrap_text(&ytext, width.max(12))
+        .into_iter()
+        .map(|l| Line::from(Span::styled(l, pal.base())))
+        .collect();
+    if let Some(y) = crate::outlook::yesterday_day(rich) {
+        ylines.push(Line::from(vec![
+            txt("WIND MAX ", pal.dim_s()),
+            txt(u.fmt_wind(y.wind_max_kmh), pal.base()),
+            txt("  GUST ", pal.dim_s()),
+            txt(y.gust_max_kmh.map(|g| u.fmt_wind(g)).unwrap_or_else(|| "-".into()), pal.base()),
+            txt(format!("  P{:.0}%", y.precip_prob_max.unwrap_or(0.0)), pal.dim_s()),
+        ]));
+    }
+    out.push(("YESTERDAY COMPARISON", ylines));
+    out
+}
+
+fn draw_outlook_panel(f: &mut Frame, title: &str, lines: Vec<Line<'static>>, area: Rect, pal: &Palette, hits: &mut HitMap) {
+    let inner = boxed(f, area, Some(title), pal, false, hits, PanelKind::Outlook);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    f.render_widget(Paragraph::new(Text::from(lines)).style(pal.base()), inner);
+}
+
+fn draw_outlook(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut HitMap) {
+    if app.data.is_none() {
+        draw_state(f, app, area, pal, hits);
+        return;
+    }
+    if area.width >= 108 {
+        let cols = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).split(area);
+        let left = Layout::vertical([Constraint::Length(10), Constraint::Min(6), Constraint::Length(5)]).split(cols[0]);
+        let right = Layout::vertical([Constraint::Length(8), Constraint::Length(6), Constraint::Min(8)]).split(cols[1]);
+        let sec_w = (area.width / 2) as usize;
+        let mut it = outlook_sections(app, pal, sec_w).into_iter();
+        let wind = it.next().unwrap_or(("WIND // COMPASS", Vec::new()));
+        let hourly = it.next().unwrap_or(("NEXT 24H", Vec::new()));
+        let weekly = it.next().unwrap_or(("7-DAY", Vec::new()));
+        let totals = it.next().unwrap_or(("PRECIP TOTALS", Vec::new()));
+        let sky = it.next().unwrap_or(("SUN // MOON", Vec::new()));
+        let yesterday = it.next().unwrap_or(("YESTERDAY", Vec::new()));
+        draw_outlook_panel(f, wind.0, wind.1, left[0], pal, hits);
+        draw_outlook_panel(f, hourly.0, hourly.1, left[1], pal, hits);
+        draw_outlook_panel(f, totals.0, totals.1, left[2], pal, hits);
+        draw_outlook_panel(f, sky.0, sky.1, right[0], pal, hits);
+        draw_outlook_panel(f, yesterday.0, yesterday.1, right[1], pal, hits);
+        draw_outlook_panel(f, weekly.0, weekly.1, right[2], pal, hits);
+    } else {
+        let inner = boxed(f, area, Some("OUTLOOK // SCROLL"), pal, false, hits, PanelKind::Outlook);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (title, sec) in outlook_sections(app, pal, inner.width as usize) {
+            lines.push(Line::from(Span::styled(format!("── {title} ──"), pal.accent_s())));
+            lines.extend(sec);
+            lines.push(Line::from(""));
+        }
+        f.render_widget(
+            Paragraph::new(Text::from(lines)).style(pal.base()).scroll((app.briefing_scroll, 0)),
+            inner,
+        );
+    }
+}
+
+/// Full-screen source view: station/grid origin for each value, then the
+/// field-by-field cross-check between official and third-party sources.
+fn draw_sources_full(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut HitMap) {
+    if app.data.is_none() {
+        draw_state(f, app, area, pal, hits);
+        return;
+    }
+    let inner = boxed(f, area, Some("STATIONS // SOURCES // CROSS-CHECK"), pal, false, hits, PanelKind::Sources);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let Some(d) = &app.data else { return };
+    let loc = app.active_location();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let head = |lines: &mut Vec<Line<'static>>, s: &str| lines.push(Line::from(Span::styled(s.to_string(), pal.accent_s())));
+    let freshness = |stale: bool| if stale { "CACHED (last good data)" } else { "FRESH" };
+
+    head(&mut lines, "PRIMARY SOURCE // VALUE PROVENANCE");
+    let w = &d.weather;
+    lines.push(Line::from(vec![
+        txt(" ", pal.dim_s()),
+        txt(format!("{} · {}", d.source.label(), d.source.tag()), pal.bright_s()),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "   origin: {} · obs {} LCL · fetched {} LCL · {}",
+            if w.origin.is_empty() { "source point" } else { w.origin.as_str() },
+            w.current.time.format("%Y-%m-%d %H:%M"),
+            w.unix_to_local(w.fetched_at).format("%Y-%m-%d %H:%M"),
+            freshness(d.weather_stale)
+        ),
+        if d.weather_stale { pal.warn_s() } else { pal.base() },
+    )));
+    lines.push(Line::from(Span::styled(
+        format!("   point: {:.4}, {:.4} · timezone {}", loc.latitude, loc.longitude, w.timezone),
+        pal.dim_s(),
+    )));
+    lines.push(Line::from(""));
+
+    head(&mut lines, "ALL SOURCES THAT ANSWERED");
+    for s in &d.all_sources {
+        let (mark, st) = if s.stale { ("~", pal.warn_s()) } else { ("✓", pal.ok_s()) };
+        lines.push(Line::from(vec![
+            txt(format!(" {mark} "), st),
+            txt(format!("{:<12}", s.source.tag()), pal.bright_s()),
+            txt(s.source.label(), pal.base()),
+            txt(format!("  {}", freshness(s.stale)), if s.stale { pal.warn_s() } else { pal.dim_s() }),
+        ]));
+        let wx = &s.data;
+        let origin = if wx.origin.is_empty() { "source point" } else { wx.origin.as_str() };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "      origin {} · obs {} LCL · fetched {} LCL · temp {} / feels {} · wind {} · precip {}",
+                origin,
+                wx.current.time.format("%H:%M"),
+                wx.unix_to_local(wx.fetched_at).format("%H:%M"),
+                app.units().fmt_temp(wx.current.temp_c),
+                app.units().fmt_temp(wx.current.feels_c),
+                app.units().fmt_wind(wx.current.wind_kmh),
+                app.units().fmt_precip(wx.current.precip_mm)
+            ),
+            pal.dim_s(),
+        )));
+    }
+    for (s, e) in &d.source_errors {
+        lines.push(Line::from(Span::styled(
+            format!(" ✗ {:<12} unavailable — {e}", s.tag()),
+            pal.warn_s(),
+        )));
+    }
+    lines.push(Line::from(""));
+
+    head(&mut lines, "FIELD-BY-FIELD CROSS-CHECK (official vs third-party)");
+    let cc = &d.crosscheck;
+    if cc.single_source {
+        lines.push(Line::from(Span::styled(
+            " Only one source answered — no field comparison possible; confidence capped.",
+            pal.warn_s(),
+        )));
+    }
+    for fc in &cc.fields {
+        let st = match fc.status {
+            crate::crosscheck::CheckStatus::Agree => pal.ok_s(),
+            crate::crosscheck::CheckStatus::Disagree => pal.warn_s(),
+            crate::crosscheck::CheckStatus::Missing => pal.dim_s(),
+        };
+        lines.push(Line::from(vec![
+            txt(format!(" [{}] ", fc.status.tag()), st),
+            txt(format!("{}: ", fc.field), pal.base()),
+            txt(fc.note.clone(), if fc.status == crate::crosscheck::CheckStatus::Disagree { pal.warn_s() } else { pal.base() }),
+        ]));
+        if fc.status == crate::crosscheck::CheckStatus::Disagree {
+            lines.push(Line::from(Span::styled(
+                format!("      why: {}", crate::crosscheck::explain_field(fc)),
+                pal.dim_s(),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+
+    head(&mut lines, "RADAR SOURCE");
+    match app.radar.source {
+        Some(s) => lines.push(Line::from(vec![
+            txt(" ", pal.dim_s()),
+            txt(s.label(), pal.bright_s()),
+            txt(" · frames for the radar view", pal.dim_s()),
+        ])),
+        None => lines.push(Line::from(Span::styled(" not loaded yet", pal.dim_s()))),
+    }
+    if let Some(x) = &app.radar.xcheck {
+        lines.push(Line::from(vec![
+            txt(format!(" [{}] ", x.status.tag()), if x.status == crate::crosscheck::CheckStatus::Agree { pal.ok_s() } else { pal.warn_s() }),
+            txt(x.note.clone(), pal.base()),
+        ]));
+    }
+    lines.push(Line::from(""));
+
+    head(&mut lines, "CONFIDENCE");
+    lines.push(Line::from(vec![
+        txt(format!(" {} {}/100", cc.confidence.label(), cc.score), conf_style(cc.confidence, pal)),
+        txt(format!(" · preferred {}", cc.preferred.map(|p| p.tag()).unwrap_or_else(|| "none".into())), pal.accent_s()),
+        txt(format!(" · {} agree, {} disagree, {} n/a", cc.agree, cc.disagree, cc.missing), pal.base()),
+    ]));
+    for r in &cc.reasons {
+        lines.push(Line::from(Span::styled(format!(" · {r}"), pal.dim_s())));
+    }
+    for l in wrap_text(&format!("{} {}", cc.summary, cc.reason), inner.width as usize) {
+        lines.push(Line::from(Span::styled(l, pal.base())));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑↓ / wheel scroll · right-click copies · X exports this view",
+        pal.dim_s(),
+    )));
+    f.render_widget(
+        Paragraph::new(Text::from(lines)).style(pal.base()).scroll((app.briefing_scroll, 0)),
+        inner,
+    );
+}
+
+/// Personal watch rule editor overlay (key w).
+fn draw_watch(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut HitMap) {
+    let n = app.config.watch.len() as u16;
+    let w = 88.min(area.width.saturating_sub(4)).max(40);
+    let h = (n + 7).min(area.height.saturating_sub(2)).max(7);
+    let rect = centered(area, w, h);
+    f.render_widget(Clear, rect);
+    let inner = boxed(f, rect, Some("MY WATCH // PERSONAL ALERTS"), pal, true, hits, PanelKind::Watch);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "Up/Down select · Space/Enter on-off · +/- threshold · A add · X remove · W/Esc close",
+        pal.dim_s(),
+    )));
+    if app.config.watch.is_empty() {
+        lines.push(Line::from(Span::styled("No rules yet — press A to add one.", pal.base())));
+    }
+    for (i, r) in app.config.watch.iter().enumerate() {
+        let y = inner.y + 1 + i as u16;
+        if y >= inner.y + inner.height {
+            break;
+        }
+        let active = app.triggers.iter().find(|t| t.rule_id == r.id());
+        let selected = i == app.watch_sel;
+        let style = if selected { pal.sel() } else { pal.base() };
+        let on = if r.enabled { "●" } else { "○" };
+        let status = if let Some(t) = active {
+            format!("ACTIVE — {}", t.detail)
+        } else if !r.enabled {
+            "off".to_string()
+        } else {
+            r.kind.meaning().to_string()
+        };
+        let raw = format!(
+            " {} {on} {:<14} {:>10}  {}",
+            if selected { "▸" } else { " " },
+            r.kind.label(),
+            r.threshold_text(),
+            status
+        );
+        let row = Rect::new(inner.x, y, inner.width, 1);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(pad_line(&raw, inner.width as usize), style))).style(pal.base()),
+            row,
+        );
+        hits.add(row, HitTarget::WatchRow(i));
+    }
+    let note_y = inner.y + inner.height.saturating_sub(2);
+    let note = Line::from(vec![
+        txt("New hits ", pal.dim_s()),
+        txt("flash in the banner", pal.bright_s()),
+        txt(", write a line to ", pal.dim_s()),
+        txt(crate::watch::log_path().display().to_string(), pal.base()),
+        txt(" and ring the bell.", pal.dim_s()),
+    ]);
+    f.render_widget(Paragraph::new(note).style(pal.base()), Rect::new(inner.x, note_y, inner.width, 1));
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled("Click a row to turn it on or off · click outside closes", pal.dim_s()))).style(pal.base()),
+        Rect::new(inner.x, inner.y + inner.height.saturating_sub(1), inner.width, 1),
+    );
+}
+
 fn style_check_line(line: &str, pal: &Palette) -> Line<'static> {
     let style = if line.starts_with("[AGREE]") {
         pal.ok_s()
@@ -1405,7 +2059,7 @@ fn draw_alert_detail(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: 
             txt("RANK ", pal.dim_s()),
             txt(format!("#{}", idx + 1), pal.bright_s()),
             txt("  SEVERITY ", pal.dim_s()),
-            txt(a.severity.to_uppercase(), pal.bright_s()),
+            txt(a.severity.to_uppercase(), severity_style(&a.severity, pal)),
             txt("  SOURCE ", pal.dim_s()),
             txt(a.source.clone(), pal.accent_s()),
         ]),
@@ -1459,7 +2113,7 @@ fn draw_alert_accordion(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hit
         rows.push((
             i,
             Line::from(vec![
-                txt(format!("{marker} [{}] ", a.severity.to_uppercase()), pal.warn_s()),
+                txt(format!("{marker} [{}] ", a.severity.to_uppercase()), severity_style(&a.severity, pal)),
                 txt(a.event.clone(), pal.bright_s()),
             ]),
         ));
@@ -1551,28 +2205,33 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut Hit
         lines.push(Line::from(Span::styled(s.to_string(), pal.base())));
     };
     head(&mut lines, "KEYS");
-    body(&mut lines, "  1-5 / Tab / Shift-Tab   switch sections (DASH, RADAR, INTEL, ALERT, HELP)");
-    body(&mut lines, "  r refresh · l locations · s location picker · n / p next / prev location · t theme · q / Ctrl-C quit");
-    body(&mut lines, "  Pickers (open with key or click, ↑↓ Enter, Esc closes): s location · u units · m map · y radar layer");
-    body(&mut lines, "  g radar range · f animation speed · e theme · d auto-detect location");
+    body(&mut lines, "  1-7 / Tab / Shift-Tab   DASH · RADAR · INTEL · ALERT · HELP · OUTLOOK · SOURCES");
+    body(&mut lines, "  r refresh now · i auto refresh interval · l locations · n / p next / prev location");
+    body(&mut lines, "  s location picker · u units (°C/°F · km/h/mph · mm/in) · m map · y radar layer");
+    body(&mut lines, "  g radar range · f animation speed · e theme · d auto-detect location · t theme toggle");
+    body(&mut lines, "  w my watch rules · x export view (text, HTML, or copy) · q / Ctrl-C quit");
     body(&mut lines, "  Dashboard: ↑↓ or wheel scroll hourly · ←→ select hour");
     body(&mut lines, "  Radar: arrows / hjkl pan · +/- zoom · space play/pause · , . step frames · c recenter · Home/End");
+    body(&mut lines, "  Watch editor: Space/Enter on-off · +/- threshold · A add · X remove · Esc close");
     body(&mut lines, "  Lists: ↑↓ jk scroll · PgUp/PgDn · Enter expands the selected alert");
     lines.push(Line::from(""));
     head(&mut lines, "MOUSE");
-    body(&mut lines, "  Left click: tabs, location list rows, alert entries, forecast hours/days, radar cell (pins the point)");
-    body(&mut lines, "  Right click: context menu on the radar map and on every panel (copy, origin, forecast, zoom, alerts)");
-    body(&mut lines, "  Controls strip: click or right-click a value to open its picker (LOC UNITS MAP LAYER RANGE SPEED THEME)");
-    body(&mut lines, "  Wheel: scroll lists · over the radar scope: zoom in / out");
-    body(&mut lines, "  Drag on the radar scope: pan the map (release to reload frames)");
+    body(&mut lines, "  Left click: tabs, hours, days, alerts, location rows, dropdowns, radar cell pin, timeline tick");
+    body(&mut lines, "  Right click: context menu on every panel (copy, export, origin, forecast, zoom, alerts, watch rules)");
+    body(&mut lines, "  Controls strip: click or right-click a value to open its picker (LOC UNITS MAP LAYER RANGE SPEED REFRESH THEME)");
+    body(&mut lines, "  Wheel: scroll lists · over the radar scope: zoom in / out · drag: pan the map");
+    body(&mut lines, "  Radar timeline: click a frame tick to show that past or forecast frame (loop pauses)");
+    body(&mut lines, "  My watch overlay: click a rule row to turn it on or off · click outside closes");
     body(&mut lines, "  Hover: highlights rows, tabs and radar cells (cursor readout in RADAR INFO)");
+    body(&mut lines, "  Alert banner appears only when an official alert or a watch rule is active");
     lines.push(Line::from(""));
     head(&mut lines, "SOURCE POLICY (official first)");
     body(&mut lines, "  Official tier: ECCC citypage (GeoMet) for Canada, NWS api.weather.gov for the US,");
-    body(&mut lines, "  ECCC GeoMet radar mosaic (rain + snow) where it covers the view, ECCC / NWS alerts.");
+    body(&mut lines, "  ECCC GeoMet radar mosaic (rain + snow) where it covers the view, ECCC / NWS alerts,");
+    body(&mut lines, "  ECCC AQHI observations for Canadian air quality.");
     body(&mut lines, "  Third-party tier: Open-Meteo forecast (always fetched for cross-check + fallback),");
     body(&mut lines, "  RainViewer radar (fallback + radar coverage cross-check).");
-    body(&mut lines, "  Cache: one entry per source (forecast 10 min, alerts 5 min, radar index 5 min).");
+    body(&mut lines, "  Cache: one entry per source (forecast 10 min, alerts 5 min, AQHI 30 min, radar index 5 min).");
     body(&mut lines, "  Every panel title carries the source and tier badge, e.g. [ECCC·OFF] or [OPENMETEO·3P].");
     lines.push(Line::from(""));
     head(&mut lines, "AI CROSS-CHECK (rules compute, model narrates)");
@@ -1581,10 +2240,30 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut Hit
     body(&mut lines, "  Flags disagreements beyond thresholds, scores confidence (HIGH / MEDIUM / LOW) and");
     body(&mut lines, "  prefers official tier unless it is stale and the third party is fresh.");
     lines.push(Line::from(""));
+    head(&mut lines, "WHAT YOU CAN SEE");
+    body(&mut lines, "  DASH: current (dew point, pressure trend, visibility, UV, AQHI, sunrise/sunset, day length, moon),");
+    body(&mut lines, "  hourly table, daily table, alerts, intel, sources. Alert banner only shows when something is active.");
+    body(&mut lines, "  OUTLOOK (6): wind compass dial and 6 h turn, 24 h temp curve + precip chance bars, 7-day hi/lo range");
+    body(&mut lines, "  bars with daily precip, 24 h and 7-day rain/snow totals, sun + moon + AQHI, yesterday comparison.");
+    body(&mut lines, "  RADAR (2): real radar frames over a map (no moving sweep), timeline scrubber, zoom, pan, pin coordinates.");
+    body(&mut lines, "  SOURCES (7): station/grid origin for each value, freshness, field-by-field differences and confidence.");
+    body(&mut lines, "  ALERTS (4): ECCC/NWS alerts with severity, rank, end time and what each alert means for you.");
+    lines.push(Line::from(""));
+    head(&mut lines, "WATCH RULES (personal alerts)");
+    body(&mut lines, "  Frost: temperature at or below a limit. Wind: wind or gust at or above a limit.");
+    body(&mut lines, "  Rain/snow start: precipitation in the next N hours. Temp drop: fall of N °C within 12 h.");
+    body(&mut lines, "  A hit shows in the banner and alerts strip, writes a line to notify.log in the cache folder,");
+    body(&mut lines, "  and rings the terminal bell. Rules are saved in config.toml.");
+    lines.push(Line::from(""));
+    head(&mut lines, "EXPORT AND OFFLINE");
+    body(&mut lines, "  x opens export: save a text or HTML snapshot to a folder you type, or copy the view (OSC 52).");
+    body(&mut lines, "  Offline: the last good data stays on screen with its time marked CACHED. A failed refresh never");
+    body(&mut lines, "  clears good data. Cached entries are kept on disk and reused when the network is down.");
+    lines.push(Line::from(""));
     head(&mut lines, "CONFIG");
-    body(&mut lines, "  theme = \"amber\" | \"green\" · official_first = true · sweep = true · mouse = true");
+    body(&mut lines, "  theme = \"amber\" | \"green\" · official_first = true · mouse = true · refresh_secs = 600");
     body(&mut lines, "  map = \"off\" | \"coast\" | \"borders\" | \"full\" · radar_product = \"composite\" | \"rain\" | \"snow\"");
-    body(&mut lines, "  anim_speed = \"slow\" | \"normal\" | \"fast\" · first run and --locate auto-detect the home station");
+    body(&mut lines, "  anim_speed = \"slow\" | \"normal\" | \"fast\" · last_location, export_dir, watch rules");
     body(&mut lines, "  ~/.config/weather-tui/config.toml (--config or WEATHER_TUI_CONFIG to override)");
     let para = Paragraph::new(Text::from(lines))
         .style(pal.base())
@@ -1638,29 +2317,49 @@ fn draw_locations(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mu
 }
 
 fn draw_input(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut HitMap) {
-    let (title, prompt) = match app.mode {
-        InputMode::AddLocation => ("ADD LOCATION", "Place name:"),
-        InputMode::RenameLocation(_) => ("RENAME LOCATION", "New name:"),
+    let (title, prompt, value, status): (&str, &str, String, String) = match app.mode {
+        InputMode::AddLocation => (
+            "ADD LOCATION",
+            "Place name: ",
+            app.add_query.clone(),
+            if app.add_busy { format!("Searching {}…", spinner(app)) } else { "Enter confirm · Esc cancel".into() },
+        ),
+        InputMode::RenameLocation(_) => (
+            "RENAME LOCATION",
+            "New name: ",
+            app.add_query.clone(),
+            "Enter save · Esc cancel".into(),
+        ),
+        InputMode::ExportFolder => (
+            if app.export_html { "EXPORT // HTML FILE" } else { "EXPORT // TEXT FILE" },
+            "Folder: ",
+            app.export_dir_input.clone(),
+            "Enter saves the file · Esc cancels".into(),
+        ),
         _ => return,
     };
-    let w = 60.min(area.width.saturating_sub(4)).max(24);
-    let h = 7.min(area.height.saturating_sub(2)).max(5);
+    let w = 66.min(area.width.saturating_sub(4)).max(24);
+    let h = 8.min(area.height.saturating_sub(2)).max(5);
     let rect = centered(area, w, h);
     f.render_widget(Clear, rect);
     let inner = boxed(f, rect, Some(title), pal, true, hits, PanelKind::General);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let text = format!("{prompt} {}█", app.add_query);
-    let status = if app.add_busy {
-        format!("Searching {}…", spinner(app))
+    let text = format!("{prompt}{value}█");
+    let extra = if matches!(app.mode, InputMode::ExportFolder) {
+        format!(
+            "{}",
+            if app.export_html { "Writes weather-<place>-<date>.html" } else { "Writes weather-<place>-<date>.txt" }
+        )
     } else {
-        "Enter confirm · Esc cancel".into()
+        String::new()
     };
     let lines = vec![
         Line::from(Span::styled(text, pal.bright_s())),
         Line::from(""),
         Line::from(Span::styled(status, pal.dim_s())),
+        Line::from(Span::styled(extra, pal.dim_s())),
     ];
     f.render_widget(Paragraph::new(Text::from(lines)).style(pal.base()).wrap(Wrap { trim: false }), inner);
 }
@@ -1780,7 +2479,7 @@ fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, pal: &Palette, hits: &mut
         .map(|i| i.label.chars().count() + i.hint.chars().count() + 6)
         .max()
         .unwrap_or(12) as u16;
-    let w = body_w.max(title.chars().count() as u16 + 4).min(area.width.saturating_sub(2)).max(18);
+    let w = body_w.max(title.chars().count() as u16 + 8).min(area.width.saturating_sub(2)).max(18);
     let h = (items.len() as u16 + 2).min(area.height.saturating_sub(2)).max(3);
     let max_x = area.x + area.width.saturating_sub(w);
     let x = dd.x.min(max_x).max(area.x);
@@ -2191,13 +2890,11 @@ use crate::config::{AnimSpeed, Config, MapSetting, RadarProduct, SavedLocation, 
         }
         // N/E/S/W sit on the panel border; bearing ticks replace part of the top border.
         assert!(text.contains("┬"), "no bearing ticks on the scope border");
-        let pal = theme::palette(ThemeSetting::Amber);
-        // Sweep line uses the accent colour with a line-drawing glyph.
-        let sweep_cell = buf
-            .content
-            .iter()
-            .any(|c| c.fg == pal.accent && ["│", "╱", "─", "╲"].contains(&c.symbol()));
-        assert!(sweep_cell, "no accent sweep glyph found");
+        // No ticking sweep animation: the radar shows real frames over the map only.
+        assert!(!app.config.sweep, "sweep must be off by default");
+        app.sweep_deg = 123;
+        app.on_tick(5_000_000);
+        assert_eq!(app.sweep_deg, 0, "tick must not rotate a sweep line");
         // The location marker is drawn on empty scope cells.
         assert!(find_cell(&buf, "◉").is_some());
         // Grid geometry matches the hit map: centre cell is clickable.
@@ -2991,5 +3688,305 @@ use crate::config::{AnimSpeed, Config, MapSetting, RadarProduct, SavedLocation, 
         assert!(t.contains("#1 [SEVERE] Snowfall Warning"), "{t}");
         assert!(t.contains("WHAT IT MEANS FOR YOU"), "{t}");
         assert!(t.contains("slippery"), "{t}");
+    }
+
+    #[test]
+    fn dashboard_shows_extra_conditions_and_offline_last_good() {
+        let mut app = test_app(Tab::Dashboard, false);
+        app.aqhi = Some(crate::api::aqhi::AqhiReading {
+            value: 2.1,
+            station: "Winnipeg".into(),
+            observed: "2026-12-24T19:00:00Z".into(),
+        });
+        let t = joined(&render(&mut app, 140, 42));
+        for needle in [
+            "DEW ",
+            "PRES ",
+            "VIS ",
+            "UV ",
+            "AQHI 2.1 LOW",
+            "SUN ↑",
+            "DAY ",
+            "MOON ",
+            "UPD ",
+            "REFRESH 10M ▾",
+        ] {
+            assert!(t.contains(needle), "missing {needle:?} in:\n{t}");
+        }
+        // Stale (cached) data: keep it on screen and show the last good time.
+        let loc_key = app.active_location().key();
+        let seq = app.seq;
+        let mut w = sample_weather();
+        w.fetched_at = w.now_unix() - 3600;
+        let chain = ChainResult {
+            sources: vec![
+                ForecastSource { source: SourceId::EcccCitypage.info(), data: w.clone(), stale: true },
+                ForecastSource { source: SourceId::OpenMeteo.info(), data: w, stale: true },
+            ],
+            errors: vec![],
+        };
+        app.apply_refreshed(loc_key.clone(), seq, Ok(chain), Ok((AlertsResult { alerts: vec![sample_alert()], note: None }, false)));
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("CACHED"), "{t}");
+        assert!(t.contains("last good data"), "{t}");
+        // A failed refresh keeps the good cached data on screen.
+        app.apply_refreshed(loc_key, seq, Err("network down".into()), Err("offline".into()));
+        assert!(app.data.is_some(), "cached data must survive a failed refresh");
+        assert!(app.status.contains("refresh failed"), "{}", app.status);
+    }
+
+    #[test]
+    fn outlook_tab_shows_wind_chart_weekly_totals_sun_moon_yesterday() {
+        let mut app = test_app(Tab::Outlook, true);
+        let t = joined(&render(&mut app, 140, 42));
+        for needle in [
+            "WIND // COMPASS",
+            "NEXT 24H // TEMP + PRECIP CHANCE",
+            "7-DAY // HI-LO RANGE + PRECIP",
+            "PRECIP TOTALS",
+            "SUN // MOON // AIR // UPDATE",
+            "YESTERDAY COMPARISON",
+            "NEXT 24H ",
+            "NEXT 7 DAYS ",
+            "SUNRISE ",
+            "MOON ",
+            "LAST GOOD ",
+            "Yesterday:",
+            "PAST 6H ",
+        ] {
+            assert!(t.contains(needle), "missing {needle:?} in:\n{t}");
+        }
+        // Narrow terminal: one scrollable outlook panel.
+        let t = joined(&render(&mut app, 80, 24));
+        assert!(t.contains("OUTLOOK // SCROLL"), "{t}");
+        assert!(t.contains("WIND // COMPASS"), "{t}");
+        // Right-click menu works on the outlook panels.
+        let _ = render(&mut app, 140, 42);
+        right_click(&mut app, &HitTarget::Panel(PanelKind::Outlook));
+        let m = app.menu.as_ref().expect("outlook menu");
+        assert!(m.items.iter().any(|i| i.label.contains("Export view")), "{:?}", m.items);
+        app.menu = None;
+    }
+
+    #[test]
+    fn sources_tab_shows_origins_and_field_differences() {
+        let mut app = test_app(Tab::Sources, true);
+        // Make the two sources disagree on temperature so the why-line shows.
+        if let Some(d) = app.data.as_mut() {
+            if let Some(src) = d.all_sources.get_mut(1) {
+                src.data.current.temp_c += 6.0;
+            }
+            let now_ref = crate::crosscheck::reference_time(&d.all_sources);
+            d.crosscheck = crate::crosscheck::build_crosscheck(&d.all_sources, None, now_ref);
+        }
+        let t = joined(&render(&mut app, 140, 42));
+        for needle in [
+            "STATIONS // SOURCES // CROSS-CHECK",
+            "PRIMARY SOURCE // VALUE PROVENANCE",
+            "origin: ",
+            "model grid 49.88",
+            "ALL SOURCES THAT ANSWERED",
+            "FIELD-BY-FIELD CROSS-CHECK",
+            "[DISAGREE] current temp",
+            "why: ",
+            "RADAR SOURCE",
+            "CONFIDENCE",
+        ] {
+            assert!(t.contains(needle), "missing {needle:?} in:\n{t}");
+        }
+    }
+
+    #[test]
+    fn banner_hides_when_nothing_is_active_and_watch_rules_show() {
+        let mut app = test_app(Tab::Dashboard, false);
+        // Default watch rules already fire on the cold fixture, but the official
+        // alert wins the banner while it is active.
+        assert!(!app.triggers.is_empty(), "frost watch should fire on the fixture");
+        if let Some(d) = app.data.as_mut() {
+            d.alerts.clear();
+        }
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("MY WATCH // FROST WATCH"), "{t}");
+        // Disable all rules and clear alerts: no banner row at all.
+        for r in &mut app.config.watch {
+            r.enabled = false;
+        }
+        app.refresh_watch(false);
+        let _ = app.take_actions();
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(app.triggers.is_empty());
+        assert!(app.hits.rect_of(&HitTarget::Panel(PanelKind::Banner)).is_none(), "banner must hide when nothing is active");
+        assert!(!t.contains("NO ACTIVE ALERTS"), "{t}");
+        assert!(!t.contains("MY WATCH //"), "{t}");
+    }
+
+    #[test]
+    fn watch_overlay_edits_rules_with_keyboard_and_mouse() {
+        let mut app = test_app(Tab::Dashboard, false);
+        let _ = app.take_actions();
+        key(&mut app, KeyCode::Char('w'));
+        assert!(app.watch_open);
+        let t = joined(&render(&mut app, 140, 42));
+        for needle in ["MY WATCH // PERSONAL ALERTS", "FROST", "WIND", "RAIN/SNOW START", "TEMP DROP", "ACTIVE — "] {
+            assert!(t.contains(needle), "missing {needle:?} in:\n{t}");
+        }
+        // Add a rule.
+        let before = app.config.watch.len();
+        key(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.config.watch.len(), before + 1);
+        assert!(app.take_actions().iter().any(|a| matches!(a, Action::SaveConfig)));
+        // Toggle the selected rule with Enter and adjust its threshold.
+        let enabled = app.config.watch[app.watch_sel].enabled;
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.config.watch[app.watch_sel].enabled, !enabled);
+        let th = app.config.watch[app.watch_sel].threshold;
+        key(&mut app, KeyCode::Char('+'));
+        assert_eq!(app.config.watch[app.watch_sel].threshold, th + app.config.watch[app.watch_sel].kind.step());
+        // Mouse click on a row toggles it.
+        let _ = render(&mut app, 140, 42);
+        let row = app.hits.rect_of(&HitTarget::WatchRow(1)).expect("watch row").clone();
+        let was = app.config.watch[1].enabled;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), row.x + 1, row.y));
+        assert_eq!(app.config.watch[1].enabled, !was);
+        assert!(app.watch_open, "clicking a row keeps the overlay open");
+        // Remove the selected rule, then close with Esc.
+        let n = app.config.watch.len();
+        key(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.config.watch.len(), n - 1);
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.watch_open);
+    }
+
+    #[test]
+    fn export_menu_builds_text_and_html_and_copy() {
+        let mut app = test_app(Tab::Dashboard, false);
+        let _ = app.take_actions();
+        if let Some(d) = app.data.as_mut() {
+            if let Some(a) = d.alerts.first_mut() {
+                a.event = "<Storm & Wind>".into();
+            }
+        }
+        key(&mut app, KeyCode::Char('x'));
+        assert!(app.menu.is_some());
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("EXPORT VIEW"), "{t}");
+        assert!(t.contains("Save as text file"), "{t}");
+        assert!(t.contains("Save as HTML file"), "{t}");
+        assert!(t.contains("Copy view to clipboard"), "{t}");
+        // Pick the text export (first entry), type a folder and confirm.
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, InputMode::ExportFolder));
+        app.export_dir_input = "/tmp/weather-tui-test-out".into();
+        let prompt = joined(&render(&mut app, 140, 42));
+        assert!(prompt.contains("EXPORT // TEXT FILE"), "{prompt}");
+        key(&mut app, KeyCode::Enter);
+        let acts = app.take_actions();
+        let saved = acts
+            .iter()
+            .find_map(|a| match a {
+                Action::SaveExport { path, content } => Some((path.clone(), content.clone())),
+                _ => None,
+            })
+            .expect("save export action");
+        assert_eq!(saved.0.parent().unwrap().to_str().unwrap(), "/tmp/weather-tui-test-out");
+        assert!(saved.0.file_name().unwrap().to_str().unwrap().starts_with("weather-winnipeg-"));
+        assert!(saved.0.extension().unwrap() == "txt");
+        for needle in ["Weather TUI view", "CURRENT", "HOURLY FORECAST", "DAILY FORECAST", "BRIEFING", "ALERTS", "<Storm & Wind>"] {
+            assert!(saved.1.contains(needle), "missing {needle:?} in export:\n{}", saved.1);
+        }
+        assert!(acts.iter().any(|a| matches!(a, Action::SaveConfig)));
+        assert_eq!(app.config.export_dir, "/tmp/weather-tui-test-out");
+        // HTML export escapes markup in alert text.
+        let html = app.export_html();
+        assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+        assert!(html.contains("&lt;Storm &amp; Wind&gt;"), "{html}");
+        assert!(html.contains("Weather TUI — Winnipeg"), "{html}");
+        // Copy entry in the export menu queues OSC 52 text.
+        key(&mut app, KeyCode::Char('x'));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        let acts = app.take_actions();
+        assert!(acts.iter().any(|a| matches!(a, Action::CopyText(t) if t.contains("Weather TUI view"))), "{acts:?}");
+        // Esc in the folder prompt cancels.
+        key(&mut app, KeyCode::Char('x'));
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, InputMode::Normal));
+    }
+
+    #[test]
+    fn interval_dropdown_and_last_location_persist() {
+        let mut app = test_app(Tab::Dashboard, false);
+        let _ = app.take_actions();
+        key(&mut app, KeyCode::Char('i'));
+        assert_eq!(app.dropdown.as_ref().unwrap().kind, DropdownKind::Interval);
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("SELECT // AUTO REFRESH"), "{t}");
+        key(&mut app, KeyCode::End);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.config.refresh_secs, 3600);
+        assert!(app.refresh_due_s > 0);
+        assert!(app.take_actions().iter().any(|a| matches!(a, Action::SaveConfig)));
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("REFRESH 1H ▾"), "{t}");
+        // Switching location remembers it, and a new app restores it.
+        let mut second = app.active_location().clone();
+        second.name = "Calgary".into();
+        second.latitude = 51.05;
+        second.longitude = -114.07;
+        second.home = false;
+        app.config.locations.push(second);
+        app.set_location(1);
+        assert_eq!(app.config.last_location, app.active_location().key());
+        let _ = app.take_actions();
+        let intel = std::sync::Arc::new(crate::ai::Intelligence::with_backend(None));
+        let restored = App::new(std::path::PathBuf::from("test-config.toml"), app.config.clone(), intel);
+        assert_eq!(restored.loc_index, 1);
+        assert_eq!(restored.active_location().name, "Calgary");
+    }
+
+    #[test]
+    fn radar_timeline_clicks_switch_frames_and_loop_pauses() {
+        let mut app = test_app(Tab::Radar, true);
+        let f = sample_frame();
+        app.radar.frames = vec![f.clone(), f.clone(), f.clone()];
+        app.radar.index = 2;
+        app.radar.playing = true;
+        app.radar.loading = false;
+        let t = joined(&render(&mut app, 140, 42));
+        assert!(t.contains("TIMELINE "), "{t}");
+        assert!(t.contains("click tick"), "{t}");
+        let before = app.radar.index;
+        click(&mut app, &HitTarget::RadarFrame(0));
+        assert_eq!(app.radar.index, 0);
+        assert!(!app.radar.playing, "clicking the timeline pauses the loop");
+        assert_ne!(before, app.radar.index);
+        assert!(app.status.contains("Radar frame 1/3"), "{}", app.status);
+        // Right-click on the timeline opens its menu.
+        let _ = render(&mut app, 140, 42);
+        right_click(&mut app, &HitTarget::Panel(PanelKind::RadarTimeline));
+        let m = app.menu.as_ref().expect("timeline menu");
+        assert!(m.items.iter().any(|i| i.label.contains("Play / pause")), "{:?}", m.items);
+        app.menu = None;
+    }
+
+    #[test]
+    fn aqhi_event_applies_only_to_the_active_location() {
+        let mut app = test_app(Tab::Dashboard, false);
+        let key = app.active_location().key();
+        let reading = crate::api::aqhi::AqhiReading {
+            value: 4.2,
+            station: "Winnipeg".into(),
+            observed: "2026-12-24T19:00:00Z".into(),
+        };
+        app.apply_aqhi("other-key".into(), Ok(Some(reading.clone())));
+        assert!(app.aqhi.is_none());
+        app.apply_aqhi(key.clone(), Ok(Some(reading)));
+        assert_eq!(app.aqhi.as_ref().unwrap().value, 4.2);
+        assert_eq!(app.aqhi_error, None);
+        app.apply_aqhi(key, Err("offline".into()));
+        assert!(app.aqhi.is_none());
+        assert_eq!(app.aqhi_error.as_deref(), Some("offline"));
     }
 }

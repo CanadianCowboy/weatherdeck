@@ -234,6 +234,12 @@ pub struct Config {
     pub radar_product: RadarProduct,
     /// Radar loop playback speed: slow | normal | fast.
     pub anim_speed: AnimSpeed,
+    /// Key of the last used saved location (`SavedLocation::key`).
+    pub last_location: String,
+    /// Folder used by export (empty = home folder).
+    pub export_dir: String,
+    /// Personal watch rules: frost, wind, rain/snow start, temperature drop.
+    pub watch: Vec<crate::watch::WatchRule>,
     pub locations: Vec<SavedLocation>,
     pub ai: AiConfig,
 }
@@ -248,11 +254,14 @@ impl Default for Config {
             radar_loop: true,
             theme: ThemeSetting::Amber,
             official_first: true,
-            sweep: true,
+            sweep: false,
             mouse: true,
             map: MapSetting::Full,
             radar_product: RadarProduct::Composite,
             anim_speed: AnimSpeed::Normal,
+            last_location: String::new(),
+            export_dir: String::new(),
+            watch: crate::watch::default_rules(),
             locations: vec![SavedLocation::winnipeg()],
             ai: AiConfig::default(),
         }
@@ -303,6 +312,14 @@ impl Config {
         self.radar_refresh_secs = self.radar_refresh_secs.clamp(60, 86_400);
         self.radar_zoom = self.radar_zoom.min(5);
         self.ai.timeout_secs = self.ai.timeout_secs.clamp(3, 120);
+        for r in &mut self.watch {
+            r.threshold = match r.kind {
+                crate::watch::WatchKind::Frost => r.threshold.clamp(-60.0, 20.0),
+                crate::watch::WatchKind::Wind => r.threshold.clamp(10.0, 250.0),
+                crate::watch::WatchKind::RainSnow => r.threshold.clamp(1.0, 24.0),
+                crate::watch::WatchKind::TempDrop => r.threshold.clamp(1.0, 40.0),
+            };
+        }
         warn
     }
 
@@ -366,5 +383,22 @@ mod tests {
         assert_eq!(cfg.refresh_secs, 30);
         assert_eq!(cfg.radar_zoom, 5);
         assert_eq!(cfg.locations.len(), 1);
+    }
+
+    #[test]
+    fn new_fields_default_and_round_trip() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.last_location, "");
+        assert_eq!(cfg.export_dir, "");
+        assert_eq!(cfg.watch.len(), 4);
+        cfg.last_location = cfg.locations[0].key();
+        cfg.export_dir = "/tmp/weather-out".into();
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.last_location, cfg.locations[0].key());
+        assert_eq!(back.export_dir, "/tmp/weather-out");
+        assert_eq!(back.watch, cfg.watch);
+        // Old config files without the new fields get the default watch rules.
+        let old: Config = toml::from_str("units = \"metric\"\n").unwrap();
+        assert_eq!(old.watch.len(), 4);
     }
 }

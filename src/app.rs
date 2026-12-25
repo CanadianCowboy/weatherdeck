@@ -11,6 +11,7 @@ use crate::ai::tools::ToolContext;
 use crate::ai::history::{History, Sample};
 use crate::ai::{Briefing, Intelligence};
 use crate::api::alerts::{Alert, AlertsResult};
+use crate::api::aqhi::AqhiReading;
 use crate::api::open_meteo::{GeocodeResult, WeatherData};
 use crate::config::{Config, SavedLocation, ThemeSetting};
 use crate::crosscheck::{self, CrossCheck, RadarCheck};
@@ -20,6 +21,7 @@ use crate::locate::{self, Detection};
 use crate::radar::{self, RadarAnalysis, RadarView, SampledFrame, GRID_COLS, GRID_ROWS};
 use crate::sources::{ChainResult, ForecastSource, SourceInfo, Tier};
 use crate::units::Units;
+use crate::watch::{self, Trigger, WatchKind, WatchRule};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -28,10 +30,20 @@ pub enum Tab {
     Briefing,
     Alerts,
     Help,
+    Outlook,
+    Sources,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Dashboard, Tab::Radar, Tab::Briefing, Tab::Alerts, Tab::Help];
+    pub const ALL: [Tab; 7] = [
+        Tab::Dashboard,
+        Tab::Radar,
+        Tab::Briefing,
+        Tab::Alerts,
+        Tab::Help,
+        Tab::Outlook,
+        Tab::Sources,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -40,8 +52,21 @@ impl Tab {
             Tab::Briefing => "Briefing",
             Tab::Alerts => "Alerts",
             Tab::Help => "Help",
+            Tab::Outlook => "Outlook",
+            Tab::Sources => "Sources",
         }
     }
+
+    /// Tab order for the header labels (keys 1..7).
+    pub const LABEL_ORDER: [Tab; 7] = [
+        Tab::Dashboard,
+        Tab::Radar,
+        Tab::Briefing,
+        Tab::Alerts,
+        Tab::Help,
+        Tab::Outlook,
+        Tab::Sources,
+    ];
 
     pub fn index(self) -> usize {
         Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
@@ -58,6 +83,7 @@ pub enum InputMode {
     LocationPicker,
     AddLocation,
     RenameLocation(usize),
+    ExportFolder,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +196,10 @@ pub enum MenuAction {
     OpenLocations,
     DetectLocation,
     OpenDropdown(DropdownKind),
+    OpenExport,
+    ExportFile { html: bool },
+    CopyView,
+    OpenWatch,
     OpenAlert(usize),
     ToggleAlert(usize),
     ExpandAllAlerts(bool),
@@ -228,6 +258,10 @@ pub enum Action {
     PointForecast { lat: f64, lon: f64, loc: SavedLocation },
     DetectLocation,
     SaveHistory,
+    /// Write an exported text/HTML view to a file.
+    SaveExport { path: PathBuf, content: String },
+    /// Append one line to the notify log and ring the terminal bell.
+    Notify { line: String },
 }
 
 #[derive(Debug)]
@@ -261,6 +295,10 @@ pub enum AppEvent {
         result: Result<ChainResult, String>,
     },
     Located(Detection),
+    Aqhi {
+        loc_key: String,
+        result: Result<Option<AqhiReading>, String>,
+    },
     Tick(i64),
 }
 
@@ -317,6 +355,20 @@ pub struct App {
     pub history: History,
     /// Snapshot from the previous refresh of the active location.
     pub previous_sample: Option<Sample>,
+    /// ECCC AQHI reading for the active location (Canada only).
+    pub aqhi: Option<AqhiReading>,
+    pub aqhi_error: Option<String>,
+    aqhi_loc_key: String,
+    /// Personal watch rule editor overlay.
+    pub watch_open: bool,
+    pub watch_sel: usize,
+    /// Rule ids that fired on the last evaluation (re-arms when false).
+    watch_fired: Vec<String>,
+    /// Active watch triggers shown in the banner and alerts strip.
+    pub triggers: Vec<Trigger>,
+    /// Export folder prompt state.
+    pub export_html: bool,
+    pub export_dir_input: String,
 }
 
 /// Cached map underlay for one view/style combination.
@@ -328,12 +380,17 @@ pub struct MapCacheEntry {
 
 impl App {
     pub fn new(config_path: PathBuf, config: Config, intel: Arc<Intelligence>) -> Self {
-        let loc = config.locations[0].clone();
+        let loc_index = config
+            .locations
+            .iter()
+            .position(|l| !config.last_location.is_empty() && l.key() == config.last_location)
+            .unwrap_or(0);
+        let loc = config.locations[loc_index].clone();
         let view = RadarView::new(loc.latitude, loc.longitude, config.radar_zoom);
         let playing = config.radar_loop;
         let mut app = App {
             config_path,
-            loc_index: 0,
+            loc_index,
             intel,
             tab: Tab::Dashboard,
             mode: InputMode::Normal,
@@ -372,6 +429,15 @@ impl App {
             map_cache: None,
             history: History::default(),
             previous_sample: None,
+            aqhi: None,
+            aqhi_error: None,
+            aqhi_loc_key: String::new(),
+            watch_open: false,
+            watch_sel: 0,
+            watch_fired: Vec::new(),
+            triggers: Vec::new(),
+            export_html: false,
+            export_dir_input: String::new(),
             config,
         };
         app.actions.push(Action::FetchData);
@@ -389,6 +455,26 @@ impl App {
 
     pub fn units(&self) -> Units {
         Units::for_location(self.config.units, self.active_location())
+    }
+
+    /// Weather payload with the richest derived fields (visibility, UV, past
+    /// hours, yesterday daily entry). Falls back from the official primary to
+    /// the cross-check source when the official payload leaves those blank.
+    pub fn extras_weather(&self) -> Option<&WeatherData> {
+        let d = self.data.as_ref()?;
+        let rich = |w: &WeatherData| {
+            crate::outlook::yesterday_day(w).is_some()
+                || crate::outlook::visibility_m(w).is_some()
+                || crate::outlook::uv_now(w).is_some()
+        };
+        if rich(&d.weather) {
+            return Some(&d.weather);
+        }
+        d.all_sources
+            .iter()
+            .map(|s| &s.data)
+            .find(|w| rich(w))
+            .or(Some(&d.weather))
     }
 
     pub fn tool_ctx(&self) -> Option<ToolContext<'_>> {
@@ -433,6 +519,16 @@ impl App {
             return;
         }
         self.loc_index = idx;
+        let key = self.config.locations[idx].key();
+        if self.config.last_location != key {
+            self.config.last_location = key;
+            self.actions.push(Action::SaveConfig);
+        }
+        self.aqhi = None;
+        self.aqhi_error = None;
+        self.aqhi_loc_key.clear();
+        self.triggers.clear();
+        self.watch_fired.clear();
         self.data = None;
         self.load_state = LoadState::Loading;
         self.seq += 1;
@@ -559,6 +655,7 @@ impl App {
         }
         self.apply_alerts_result(alerts);
         self.after_data_change(true);
+        self.refresh_watch(true);
     }
 
     fn handle_refresh_failure(&mut self, e: String, alerts: Result<(AlertsResult, bool), String>) {
@@ -589,6 +686,59 @@ impl App {
                 }
             }
         }
+    }
+
+    pub fn apply_aqhi(&mut self, loc_key: String, result: Result<Option<AqhiReading>, String>) {
+        if loc_key != self.active_location().key() {
+            return;
+        }
+        self.aqhi_loc_key = loc_key;
+        match result {
+            Ok(v) => {
+                self.aqhi = v;
+                self.aqhi_error = None;
+            }
+            Err(e) => {
+                self.aqhi = None;
+                self.aqhi_error = Some(e);
+            }
+        }
+    }
+
+    /// Evaluate the personal watch rules against the current weather. New
+    /// triggers queue a notify-log line and a terminal bell.
+    pub fn refresh_watch(&mut self, notify_new: bool) {
+        let Some(d) = self.data.as_ref() else {
+            self.triggers.clear();
+            return;
+        };
+        let u = self.units();
+        let triggers = watch::evaluate(&self.config.watch, &d.weather, &u);
+        let mut fresh: Vec<Trigger> = Vec::new();
+        if notify_new {
+            for t in &triggers {
+                if !self.watch_fired.contains(&t.rule_id) {
+                    fresh.push(t.clone());
+                }
+            }
+        }
+        if notify_new {
+            let local = d.weather.unix_to_local(d.weather.now_unix()).format("%Y-%m-%d %H:%M").to_string();
+            let place = self.active_location().label();
+            for t in &fresh {
+                self.actions.push(Action::Notify { line: watch::log_line(t, &place, &local) });
+            }
+            if let Some(t) = fresh.first() {
+                self.status = format!("WATCH: {}", t.line());
+            }
+        }
+        self.watch_fired = triggers.iter().map(|t| t.rule_id.clone()).collect();
+        self.triggers = triggers;
+    }
+
+    fn watch_changed(&mut self) {
+        self.actions.push(Action::SaveConfig);
+        self.refresh_watch(false);
     }
 
     /// Recompute the rule-based briefing after weather/alerts changed, and ask
@@ -741,9 +891,8 @@ impl App {
     pub fn on_tick(&mut self, now_ms: i64) {
         self.spinner = self.spinner.wrapping_add(1);
         self.now_unix = now_ms / 1000;
-        if self.config.sweep && self.tab == Tab::Radar && !self.radar.frames.is_empty() {
-            self.sweep_deg = (self.sweep_deg + 7) % 360;
-        }
+        // The radar uses real frames over a map; there is no ticking sweep animation.
+        self.sweep_deg = 0;
         // Radar animation: advance frames asynchronously w.r.t. input handling.
         if self.radar.playing
             && self.tab == Tab::Radar
@@ -786,6 +935,10 @@ impl App {
             self.key_menu(key);
             return;
         }
+        if self.watch_open {
+            self.key_watch(key);
+            return;
+        }
         if self.dropdown.is_some() {
             self.key_dropdown(key);
             return;
@@ -798,6 +951,7 @@ impl App {
             InputMode::AddLocation => self.key_add_location(key),
             InputMode::LocationPicker => self.key_picker(key),
             InputMode::RenameLocation(idx) => self.key_rename(key, idx),
+            InputMode::ExportFolder => self.key_export_folder(key),
             InputMode::Normal => self.key_normal(key),
         }
     }
@@ -811,6 +965,13 @@ impl App {
             KeyCode::Char('3') => self.set_tab(Tab::Briefing),
             KeyCode::Char('4') => self.set_tab(Tab::Alerts),
             KeyCode::Char('5') | KeyCode::Char('?') => self.set_tab(Tab::Help),
+            KeyCode::Char('6') => self.set_tab(Tab::Outlook),
+            KeyCode::Char('7') => self.set_tab(Tab::Sources),
+            KeyCode::Char('w') => {
+                self.watch_open = true;
+                self.watch_sel = self.watch_sel.min(self.config.watch.len().saturating_sub(1));
+            }
+            KeyCode::Char('x') => self.open_export_menu(),
             KeyCode::Tab => self.set_tab(Tab::from_index(self.tab.index() + 1)),
             KeyCode::BackTab => self.set_tab(Tab::from_index(self.tab.index() + Tab::ALL.len() - 1)),
             KeyCode::Char('r') => {
@@ -875,8 +1036,197 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => self.help_scroll = self.help_scroll.saturating_add(1),
                     _ => {}
                 },
+                Tab::Outlook => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.scroll_active(-1),
+                    KeyCode::Down | KeyCode::Char('j') => self.scroll_active(1),
+                    _ => {}
+                },
+                Tab::Sources => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.scroll_active(-1),
+                    KeyCode::Down | KeyCode::Char('j') => self.scroll_active(1),
+                    _ => {}
+                },
             },
         }
+    }
+
+    fn key_watch(&mut self, key: KeyEvent) {
+        let len = self.config.watch.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('w') => self.watch_open = false,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.watch_sel = self.watch_sel.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.watch_sel = (self.watch_sel + 1).min(len.saturating_sub(1));
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                if let Some(r) = self.config.watch.get_mut(self.watch_sel) {
+                    r.enabled = !r.enabled;
+                }
+                self.watch_changed();
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                if let Some(r) = self.config.watch.get_mut(self.watch_sel) {
+                    r.threshold += r.kind.step();
+                }
+                let mut cfg = self.config.clone();
+                cfg.sanitize();
+                self.config.watch = cfg.watch;
+                self.watch_changed();
+            }
+            KeyCode::Char('-') | KeyCode::Char('_') => {
+                if let Some(r) = self.config.watch.get_mut(self.watch_sel) {
+                    r.threshold -= r.kind.step();
+                }
+                let mut cfg = self.config.clone();
+                cfg.sanitize();
+                self.config.watch = cfg.watch;
+                self.watch_changed();
+            }
+            KeyCode::Char('a') => {
+                let kind = WatchKind::ALL[len % WatchKind::ALL.len()];
+                self.config.watch.push(WatchRule::new(kind));
+                self.watch_sel = self.config.watch.len().saturating_sub(1);
+                self.watch_changed();
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if self.watch_sel < self.config.watch.len() {
+                    self.config.watch.remove(self.watch_sel);
+                    self.watch_sel = self.watch_sel.min(self.config.watch.len().saturating_sub(1));
+                    self.watch_changed();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------- Export ----------
+
+    fn open_export_menu(&mut self) {
+        self.dropdown = None;
+        self.menu = Some(ContextMenu {
+            x: 8,
+            y: 8,
+            title: "EXPORT VIEW".into(),
+            items: vec![
+                MenuItem { label: "Save as text file…".into(), action: MenuAction::ExportFile { html: false } },
+                MenuItem { label: "Save as HTML file…".into(), action: MenuAction::ExportFile { html: true } },
+                MenuItem { label: "Copy view to clipboard".into(), action: MenuAction::CopyView },
+            ],
+            selected: 0,
+        });
+    }
+
+    fn open_export_folder(&mut self, html: bool) {
+        self.export_html = html;
+        self.export_dir_input = if self.config.export_dir.is_empty() {
+            std::env::var("HOME").unwrap_or_else(|_| ".".into())
+        } else {
+            self.config.export_dir.clone()
+        };
+        self.mode = InputMode::ExportFolder;
+        self.status = "Export folder: type a path, Enter saves, Esc cancels".into();
+    }
+
+    fn key_export_folder(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = InputMode::Normal;
+                self.status = "Export cancelled".into();
+            }
+            KeyCode::Backspace => {
+                self.export_dir_input.pop();
+            }
+            KeyCode::Enter => {
+                let dir_text = self.export_dir_input.trim().to_string();
+                let dir = if dir_text.is_empty() { PathBuf::from(".") } else { PathBuf::from(&dir_text) };
+                let ext = if self.export_html { "html" } else { "txt" };
+                let stamp = match &self.data {
+                    Some(d) => d.weather.current.time.format("%Y%m%d-%H%M").to_string(),
+                    None => "view".into(),
+                };
+                let name = format!("weather-{}-{stamp}.{ext}", slug(&self.active_location().name));
+                let path = dir.join(name);
+                let content = if self.export_html { self.export_html() } else { self.export_text() };
+                self.config.export_dir = dir_text.clone();
+                self.actions.push(Action::SaveConfig);
+                self.actions.push(Action::SaveExport { path: path.clone(), content });
+                self.mode = InputMode::Normal;
+                self.status = format!("Saving {}", path.display());
+            }
+            KeyCode::Char(c) => {
+                if self.export_dir_input.chars().count() < 160 && (c.is_alphanumeric() || " /._-~:\\".contains(c)) {
+                    self.export_dir_input.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Plain-text snapshot of the current view (used by export and clipboard).
+    pub fn export_text(&self) -> String {
+        let loc = self.active_location();
+        let u = self.units();
+        let mut out = String::new();
+        out.push_str(&format!("Weather TUI view — {} ({:.4}, {:.4}) · units {}\n", loc.label(), loc.latitude, loc.longitude, u.temp_unit()));
+        if let Some(d) = &self.data {
+            out.push_str(&format!(
+                "Observed {} local · source {} · {}\n",
+                d.weather.current.time.format("%Y-%m-%d %H:%M"),
+                d.source.label(),
+                if d.weather_stale { "CACHED (offline)" } else { "live" }
+            ));
+            out.push_str(&format!("CURRENT\n  {}\n", self.current_text()));
+            let ow = self.extras_weather().unwrap_or(&d.weather);
+            for line in crate::outlook::outlook_lines(ow, Some(&d.weather), &u) {
+                out.push_str(&format!("  {line}\n"));
+            }
+            if let Some(a) = &self.aqhi {
+                out.push_str(&format!("  AQHI {:.1} ({}) · {}\n", a.value, crate::outlook::aqhi_category(a.value).0, a.station));
+            }
+            out.push('\n');
+            out.push_str(&self.hourly_table());
+            out.push('\n');
+            out.push_str(&self.daily_table());
+            out.push('\n');
+            out.push_str(&self.briefing_text());
+            out.push('\n');
+            out.push_str(&self.sources_text());
+            out.push('\n');
+            out.push_str("ALERTS\n");
+            if d.alerts.is_empty() {
+                out.push_str("  No active alerts.\n");
+            } else {
+                for a in &d.alerts {
+                    out.push_str(&format_alert(a));
+                }
+            }
+            if !self.triggers.is_empty() {
+                out.push_str("WATCH TRIGGERS\n");
+                for t in &self.triggers {
+                    out.push_str(&format!("  {}\n", t.line()));
+                }
+            }
+            out.push('\n');
+            out.push_str(&self.radar_summary_text());
+        } else {
+            out.push_str("No weather data loaded.\n");
+        }
+        out
+    }
+
+    /// Self-contained HTML snapshot of the current view.
+    pub fn export_html(&self) -> String {
+        let loc = self.active_location();
+        let title = format!("Weather TUI — {}", loc.label());
+        let body = self.export_text();
+        format!(
+            "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{}</title>\n<style>body{{background:#0a0804;color:#ffb000;font-family:ui-monospace,Menlo,Consolas,monospace;padding:24px;line-height:1.45}}h1{{color:#ffe096;font-size:1.25rem;letter-spacing:.08em}}pre{{white-space:pre-wrap;word-break:break-word;background:#140f06;border:1px solid #885a00;padding:16px}}</style></head>\n<body><h1>{}</h1><pre>{}</pre></body></html>\n",
+            html_escape(&title),
+            html_escape(&title),
+            html_escape(&body)
+        )
     }
 
     fn key_radar(&mut self, key: KeyEvent, shift: bool) {
@@ -1337,6 +1687,12 @@ impl App {
             Tab::Help => {
                 self.help_scroll = (self.help_scroll as i32 + delta).clamp(0, 40) as u16;
             }
+            Tab::Outlook => {
+                self.briefing_scroll = (self.briefing_scroll as i32 + delta).clamp(0, 60) as u16;
+            }
+            Tab::Sources => {
+                self.briefing_scroll = (self.briefing_scroll as i32 + delta).clamp(0, 80) as u16;
+            }
             Tab::Radar => {}
         }
     }
@@ -1443,6 +1799,13 @@ impl App {
             DropdownKind::Speed => {
                 self.config.anim_speed = dropdown::speed_at(index);
                 self.status = format!("Animation speed: {}", self.config.anim_speed.label());
+                self.actions.push(Action::SaveConfig);
+            }
+            DropdownKind::Interval => {
+                let secs = dropdown::refresh_at(index);
+                self.config.refresh_secs = secs;
+                self.refresh_due_s = crate::api::now_unix() + secs as i64;
+                self.status = format!("Auto refresh: every {}", dropdown::refresh_label(secs));
                 self.actions.push(Action::SaveConfig);
             }
         }
@@ -1599,6 +1962,8 @@ impl App {
             }
             HitTarget::Panel(PanelKind::Hourly) => {
                 push("Copy hourly table", MenuAction::Copy(self.hourly_table()));
+                push("Copy full view", MenuAction::CopyView);
+                push("Export view…", MenuAction::OpenExport);
                 push("Scroll forecast up", MenuAction::Scroll(-1));
                 push("Scroll forecast down", MenuAction::Scroll(1));
                 push("Refresh data", MenuAction::Refresh);
@@ -1612,6 +1977,8 @@ impl App {
             }
             HitTarget::Panel(PanelKind::Daily) => {
                 push("Copy daily forecast", MenuAction::Copy(self.daily_table()));
+                push("Copy full view", MenuAction::CopyView);
+                push("Export view…", MenuAction::OpenExport);
                 push("Refresh data", MenuAction::Refresh);
                 return ("DAILY FORECAST".into(), items);
             }
@@ -1644,16 +2011,42 @@ impl App {
                 push("Copy current conditions", MenuAction::Copy(self.current_text()));
                 push("Refresh data", MenuAction::Refresh);
                 push("Refresh radar", MenuAction::RefreshRadar);
+                push("Copy full view", MenuAction::CopyView);
+                push("Export view…", MenuAction::OpenExport);
+                push("My watch rules…", MenuAction::OpenWatch);
+                push("Refresh radar", MenuAction::RefreshRadar);
                 return ("CURRENT CONDITIONS".into(), items);
             }
             HitTarget::Panel(PanelKind::Briefing) | HitTarget::Panel(PanelKind::Intel) => {
                 push("Copy briefing", MenuAction::Copy(self.briefing_text()));
                 push("Copy source chain + cross-check", MenuAction::Copy(self.sources_text()));
+                push("Export view…", MenuAction::OpenExport);
                 push("Refresh data", MenuAction::Refresh);
                 return ("BRIEFING".into(), items);
             }
+            HitTarget::Panel(PanelKind::Outlook) => {
+                push("Copy full view", MenuAction::CopyView);
+                push("Export view…", MenuAction::OpenExport);
+                push("My watch rules…", MenuAction::OpenWatch);
+                push("Refresh data", MenuAction::Refresh);
+                return ("OUTLOOK".into(), items);
+            }
+            HitTarget::Panel(PanelKind::RadarTimeline) => {
+                push("Play / pause loop", MenuAction::ToggleLoop);
+                push("Refresh radar", MenuAction::RefreshRadar);
+                push("Radar range…", MenuAction::OpenDropdown(DropdownKind::Range));
+                push("Animation speed…", MenuAction::OpenDropdown(DropdownKind::Speed));
+                return ("RADAR TIMELINE".into(), items);
+            }
+            HitTarget::Panel(PanelKind::Watch) => {
+                push("My watch rules…", MenuAction::OpenWatch);
+                push("Refresh data", MenuAction::Refresh);
+                return ("MY WATCH".into(), items);
+            }
             HitTarget::Panel(PanelKind::CrossCheck) | HitTarget::Panel(PanelKind::Sources) => {
                 push("Copy source chain + cross-check", MenuAction::Copy(self.sources_text()));
+                push("Copy full view", MenuAction::CopyView);
+                push("Export view…", MenuAction::OpenExport);
                 push("Refresh data", MenuAction::Refresh);
                 push("Refresh radar", MenuAction::RefreshRadar);
                 return ("SOURCES / CROSS-CHECK".into(), items);
@@ -1665,7 +2058,9 @@ impl App {
                     push("Copy all alerts", MenuAction::CopyAllAlerts);
                 } else {
                     push("Open alerts tab", MenuAction::Tab(Tab::Alerts));
+                    push("Edit my watch rules…", MenuAction::OpenWatch);
                 }
+                push("Export view…", MenuAction::OpenExport);
                 push("Refresh data", MenuAction::Refresh);
                 return ("ALERT BANNER".into(), items);
             }
@@ -1681,6 +2076,9 @@ impl App {
                 push("Units…", MenuAction::OpenDropdown(DropdownKind::Units));
                 push("Theme…", MenuAction::OpenDropdown(DropdownKind::Theme));
                 push("Map style…", MenuAction::OpenDropdown(DropdownKind::Map));
+                push("Refresh interval…", MenuAction::OpenDropdown(DropdownKind::Interval));
+                push("My watch rules…", MenuAction::OpenWatch);
+                push("Export view…", MenuAction::OpenExport);
                 return ("CONSOLE".into(), items);
             }
             HitTarget::LocationRow(i) => {
@@ -1706,6 +2104,8 @@ impl App {
                 push("Refresh data", MenuAction::Refresh);
                 push("Refresh radar", MenuAction::RefreshRadar);
                 push("Copy status line", MenuAction::Copy(self.status.clone()));
+                push("My watch rules…", MenuAction::OpenWatch);
+                push("Export view…", MenuAction::OpenExport);
                 push("Detect location (auto)", MenuAction::DetectLocation);
                 push("Help", MenuAction::Tab(Tab::Help));
                 return ("STATUS".into(), items);
@@ -1724,11 +2124,16 @@ impl App {
             }
             HitTarget::MenuItem(_)
             | HitTarget::Panel(PanelKind::General)
+            | HitTarget::WatchRow(_)
+            | HitTarget::RadarFrame(_)
             | HitTarget::Dropdown(_)
             | HitTarget::DropdownItem(_, _) => {
                 push("Refresh data", MenuAction::Refresh);
                 push("Refresh radar", MenuAction::RefreshRadar);
                 push("Locations…", MenuAction::OpenLocations);
+                push("My watch rules…", MenuAction::OpenWatch);
+                push("Export view…", MenuAction::OpenExport);
+                push("Refresh interval…", MenuAction::OpenDropdown(DropdownKind::Interval));
                 push("Detect location (auto)", MenuAction::DetectLocation);
                 push("Switch theme (amber/green)", MenuAction::ToggleTheme);
                 push("Help", MenuAction::Tab(Tab::Help));
@@ -1869,6 +2274,18 @@ impl App {
             MenuAction::RemoveLocation(i) => self.remove_location(i),
             MenuAction::AddLocation => self.start_add_location(),
             MenuAction::OpenDropdown(kind) => self.open_dropdown(kind),
+            MenuAction::OpenExport => self.open_export_menu(),
+            MenuAction::ExportFile { html } => self.open_export_folder(html),
+            MenuAction::CopyView => {
+                let text = self.export_text();
+                self.status = format!("Copied full view ({} chars, OSC 52)", text.chars().count());
+                self.actions.push(Action::CopyText(text));
+            }
+            MenuAction::OpenWatch => {
+                self.mode = InputMode::Normal;
+                self.watch_open = true;
+                self.watch_sel = self.watch_sel.min(self.config.watch.len().saturating_sub(1));
+            }
             MenuAction::OpenLocations => {
                 self.mode = InputMode::LocationPicker;
                 self.picker_index = self.loc_index;
@@ -1946,7 +2363,34 @@ impl App {
                 self.set_tab(Tab::Dashboard);
                 self.set_location(i);
             }
-            HitTarget::Panel(PanelKind::Banner) => self.set_tab(Tab::Alerts),
+            HitTarget::Panel(PanelKind::Banner) => {
+                if self.data.as_ref().map(|d| !d.alerts.is_empty()).unwrap_or(false) {
+                    self.set_tab(Tab::Alerts);
+                } else if !self.triggers.is_empty() {
+                    self.watch_open = true;
+                }
+            }
+            HitTarget::RadarFrame(i) => {
+                if !self.radar.frames.is_empty() {
+                    self.radar.playing = false;
+                    self.radar.index = i.min(self.radar.frames.len() - 1);
+                    let fr = &self.radar.frames[self.radar.index];
+                    self.status = format!(
+                        "Radar frame {}/{} · {}{}",
+                        self.radar.index + 1,
+                        self.radar.frames.len(),
+                        crate::tactical::fmt_utc(fr.time),
+                        if fr.is_forecast { " · forecast" } else { "" }
+                    );
+                }
+            }
+            HitTarget::WatchRow(i) => {
+                if let Some(r) = self.config.watch.get_mut(i) {
+                    r.enabled = !r.enabled;
+                }
+                self.watch_sel = i;
+                self.watch_changed();
+            }
             HitTarget::Panel(PanelKind::Locations) => {
                 self.mode = InputMode::LocationPicker;
                 self.picker_index = self.loc_index;
@@ -1986,6 +2430,18 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.watch_open {
+                    if let Some(HitTarget::WatchRow(i)) = self.hits.hit(x, y) {
+                        if let Some(r) = self.config.watch.get_mut(i) {
+                            r.enabled = !r.enabled;
+                        }
+                        self.watch_sel = i;
+                        self.watch_changed();
+                    } else {
+                        self.watch_open = false;
+                    }
+                    return;
+                }
                 if self.menu.is_some() {
                     if let Some(HitTarget::MenuItem(i)) = self.hits.hit(x, y) {
                         if let Some(item) = self.menu.as_ref().and_then(|m| m.items.get(i)).map(|it| it.action.clone()) {
@@ -2028,6 +2484,10 @@ impl App {
                 self.click_target(x, y);
             }
             MouseEventKind::Down(MouseButton::Right) => {
+                if self.watch_open {
+                    self.watch_open = false;
+                    return;
+                }
                 if self.dropdown.is_some() {
                     self.dropdown = None;
                 }
@@ -2116,6 +2576,39 @@ fn bearing_between(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let east = dl.sin() * p2.cos();
     let north = p1.cos() * p2.sin() - p1.sin() * p2.cos() * dl.cos();
     radar::bearing_deg(east, north)
+}
+
+/// File-name safe version of a place name.
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "place".into()
+    } else {
+        trimmed
+    }
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn format_alert(a: &crate::api::alerts::Alert) -> String {

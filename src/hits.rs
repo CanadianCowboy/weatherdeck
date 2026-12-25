@@ -27,6 +27,9 @@ pub enum PanelKind {
     Status,
     Locations,
     PointPopup,
+    Watch,
+    Outlook,
+    RadarTimeline,
     General,
 }
 
@@ -42,6 +45,10 @@ pub enum HitTarget {
     Day(usize),
     /// Alert entry.
     AlertRow(usize),
+    /// Watch rule row in the personal watch overlay.
+    WatchRow(usize),
+    /// Radar timeline frame tick.
+    RadarFrame(usize),
     /// Location list row.
     LocationRow(usize),
     /// Panel background (right-click menu).

@@ -13,17 +13,19 @@ pub enum DropdownKind {
     Range,
     Speed,
     Theme,
+    Interval,
 }
 
 impl DropdownKind {
     /// Order of the controls strip (left to right).
-    pub const ALL: [DropdownKind; 7] = [
+    pub const ALL: [DropdownKind; 8] = [
         DropdownKind::Station,
         DropdownKind::Units,
         DropdownKind::Map,
         DropdownKind::Product,
         DropdownKind::Range,
         DropdownKind::Speed,
+        DropdownKind::Interval,
         DropdownKind::Theme,
     ];
 
@@ -36,6 +38,7 @@ impl DropdownKind {
             DropdownKind::Range => "RADAR RANGE",
             DropdownKind::Speed => "ANIMATION SPEED",
             DropdownKind::Theme => "THEME",
+            DropdownKind::Interval => "AUTO REFRESH",
         }
     }
 
@@ -49,6 +52,7 @@ impl DropdownKind {
             DropdownKind::Range => "RANGE",
             DropdownKind::Speed => "SPEED",
             DropdownKind::Theme => "THEME",
+            DropdownKind::Interval => "REFRESH",
         }
     }
 
@@ -62,6 +66,7 @@ impl DropdownKind {
             DropdownKind::Range => 'g',
             DropdownKind::Speed => 'f',
             DropdownKind::Theme => 'e',
+            DropdownKind::Interval => 'i',
         }
     }
 
@@ -86,6 +91,7 @@ impl DropdownKind {
                 ThemeSetting::Amber => "AMBER".into(),
                 ThemeSetting::Green => "GREEN".into(),
             },
+            DropdownKind::Interval => refresh_label(cfg.refresh_secs),
         }
     }
 }
@@ -115,6 +121,20 @@ pub const PRODUCTS: [RadarProduct; 3] = [RadarProduct::Composite, RadarProduct::
 pub const SPEEDS: [AnimSpeed; 3] = [AnimSpeed::Slow, AnimSpeed::Normal, AnimSpeed::Fast];
 /// Zoom levels offered by the radar range picker (0 = widest, 5 = closest).
 pub const RANGE_ZOOMS: [u8; 6] = [0, 1, 2, 3, 4, 5];
+/// Auto refresh choices in seconds.
+pub const REFRESH_SECS: [u64; 7] = [60, 120, 300, 600, 900, 1800, 3600];
+
+pub fn refresh_label(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}H", secs / 3600)
+    } else {
+        format!("{}M", (secs / 60).max(1))
+    }
+}
+
+pub fn refresh_at(i: usize) -> u64 {
+    REFRESH_SECS.get(i).copied().unwrap_or(600)
+}
 
 pub fn unit_at(i: usize) -> UnitsSetting {
     UNITS.get(i).copied().unwrap_or(UnitsSetting::Metric)
@@ -208,6 +228,10 @@ pub fn items(kind: DropdownKind, cfg: &Config, active: usize, view: &RadarView) 
             item("AMBER".into(), "amber phosphor console", cfg.theme == ThemeSetting::Amber),
             item("GREEN".into(), "green phosphor console", cfg.theme == ThemeSetting::Green),
         ],
+        DropdownKind::Interval => REFRESH_SECS
+            .iter()
+            .map(|&s| item(refresh_label(s), "auto refresh", cfg.refresh_secs == s))
+            .collect(),
     }
 }
 
@@ -216,6 +240,7 @@ pub fn current_index(kind: DropdownKind, cfg: &Config, active: usize, view: &Rad
     match kind {
         DropdownKind::Range => RANGE_ZOOMS.iter().position(|&z| z == view.zoom).unwrap_or(0),
         DropdownKind::Station => active.min(cfg.locations.len().saturating_sub(1)),
+        DropdownKind::Interval => REFRESH_SECS.iter().position(|&s| s == cfg.refresh_secs).unwrap_or(3),
         _ => items(kind, cfg, active, view).iter().position(|i| i.checked).unwrap_or(0),
     }
 }
@@ -247,6 +272,14 @@ mod tests {
             assert!(!k.control_name().is_empty());
         }
         assert_eq!(DropdownKind::for_key('z'), None);
+        assert_eq!(DropdownKind::for_key('i'), Some(DropdownKind::Interval));
+        assert_eq!(refresh_at(0), 60);
+        assert_eq!(refresh_label(600), "10M");
+        assert_eq!(refresh_label(3600), "1H");
+        let c = cfg();
+        let view = RadarView::new(49.88, -97.15, 2);
+        assert_eq!(DropdownKind::Interval.value(&c, "Winnipeg", &view), "10M");
+        assert_eq!(items(DropdownKind::Interval, &c, 0, &view).len(), REFRESH_SECS.len());
     }
 
     #[test]

@@ -248,6 +248,9 @@ pub struct WeatherData {
     pub current: CurrentWeather,
     pub hourly: Vec<HourSlot>,
     pub daily: Vec<DaySlot>,
+    /// Station, city page or model grid name for the provenance view.
+    #[serde(default)]
+    pub origin: String,
     /// Index in `hourly` of the first hour at or after the current observation time.
     pub now_idx: usize,
     /// Unix time when this data was fetched (set by the caller).
@@ -406,6 +409,7 @@ pub fn parse_forecast(raw: &RawForecast, fetched_at: i64) -> Result<WeatherData,
         current,
         hourly,
         daily,
+        origin: format!("model grid {:.2}, {:.2}", raw.latitude, raw.longitude),
         now_idx,
         fetched_at,
     })

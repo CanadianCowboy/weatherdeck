@@ -5,24 +5,25 @@ use std::time::Duration;
 
 use ratatui::crossterm::event::{Event, KeyEventKind};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+
+use std::io::{IsTerminal, Write};
 
 use weather_tui::ai::tools::ToolContext;
 use weather_tui::ai::{Briefing, Intelligence};
-use weather_tui::api::rainviewer::{RadarFrameRef, RadarIndex, Tile};
-use weather_tui::api::{alerts, now_unix, open_meteo, rainviewer};
-use weather_tui::app::{Action, App, AppEvent, LocationData, RadarReady, RadarRequest};
+use weather_tui::api::rainviewer::{RadarIndex, Tile};
+use weather_tui::api::{alerts, now_unix, open_meteo};
+use weather_tui::app::{Action, App, AppEvent, LocationData, RadarRequest};
 use weather_tui::cache::{cached_fetch, Cache};
 use weather_tui::config::{AiBackendSetting, Config, SavedLocation};
 use weather_tui::locate;
 use weather_tui::crosscheck;
-use weather_tui::radar::{self, GRID_COLS, GRID_ROWS};
-use weather_tui::sources::{self, radar_eccc, SourceId};
+use weather_tui::radar::{self, GRID_COLS};
+use weather_tui::radar_fetch::build_radar;
+use weather_tui::sources;
 use weather_tui::ui;
 
 const ALERTS_TTL: i64 = 300;
-const RADAR_INDEX_TTL: i64 = 300;
-const MAX_TILE_CACHE: usize = 400;
+const AQHI_TTL: i64 = 1800;
 
 const USAGE: &str = "\
 weather-tui - terminal weather app with live radar and built-in intelligence
@@ -35,6 +36,8 @@ ARGS:
 
 OPTIONS:
     --print          Print a text report (current, hourly, daily, briefing, alerts, radar) and exit
+    --serve          Run a local HTTP server for the bedside display (port 8765)
+    --port <PORT>    Port for --serve (default 8765)
     --locate         Re-detect the machine location (IP lookup, timezone fallback) and save it as home
     --config <PATH>  Use this config file instead of the default
     --no-ai          Force the rule-based engine (ignore any configured model)
@@ -42,11 +45,14 @@ OPTIONS:
     -V, --version    Show the version
 
 KEYS (inside the TUI):
-    1-5 / Tab        Dashboard, Radar, Briefing, Alerts, Help
+    1-7 / Tab        Dashboard, Radar, Briefing, Alerts, Help, Outlook, Sources
     r                Refresh data now
+    i                Auto refresh interval picker
     l                Locations: choose, add by name (a), remove (x)
     n / p            Next / previous saved location
-    Radar tab:       arrows/hjkl pan, +/- zoom, space play/pause, , . step frames, c recenter
+    w                My watch rules (frost, wind, rain/snow start, temp drop)
+    x                Export view (text file, HTML file, or clipboard)
+    Radar tab:       arrows/hjkl pan, +/- zoom, space play/pause, , . frames, c recenter, click timeline
     q / Ctrl-C       Quit
 
 DATA SOURCES (free, no API keys):
@@ -66,6 +72,8 @@ OPTIONAL MODEL (under the hood, never a chat UI):
 
 struct Args {
     print: bool,
+    serve: bool,
+    port: u16,
     locate: bool,
     config: Option<PathBuf>,
     place: Option<String>,
@@ -73,7 +81,15 @@ struct Args {
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
-    let mut args = Args { print: false, locate: false, config: None, place: None, no_ai: false };
+    let mut args = Args {
+        print: false,
+        serve: false,
+        port: weather_tui::server::DEFAULT_PORT,
+        locate: false,
+        config: None,
+        place: None,
+        no_ai: false,
+    };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -86,6 +102,11 @@ fn parse_args() -> Result<Option<Args>, String> {
                 return Ok(None);
             }
             "--print" => args.print = true,
+            "--serve" => args.serve = true,
+            "--port" => {
+                let p = it.next().ok_or("--port needs a number")?;
+                args.port = p.parse::<u16>().map_err(|_| format!("Bad port: {p}"))?;
+            }
             "--locate" => args.locate = true,
             "--no-ai" => args.no_ai = true,
             "--config" => {
@@ -172,6 +193,7 @@ async fn run(args: Args) -> Result<(), String> {
                         cfg.save(&path)?;
                     }
                     cfg.locations.swap(0, idx);
+                    cfg.last_location = cfg.locations[0].key();
                     if let Err(e) = cfg.save(&path) {
                         eprintln!("weather-tui: warning: could not save config: {e}");
                     }
@@ -200,6 +222,7 @@ async fn run(args: Args) -> Result<(), String> {
                 cfg.locations.insert(0, loc);
             }
         }
+        cfg.last_location = cfg.locations[0].key();
         status_note = match cfg.save(&path) {
             Ok(()) => Some(det.note.clone()),
             Err(e) => Some(format!("{} (could not save config: {e})", det.note)),
@@ -213,6 +236,11 @@ async fn run(args: Args) -> Result<(), String> {
         app.history = saved.value;
     }
 
+    if args.serve {
+        let loc = app.active_location().clone();
+        let config = app.config.clone();
+        return weather_tui::server::run_serve(client, cache, config, loc, args.port).await;
+    }
     if args.print {
         return run_print(&mut app, &client, &cache, status_note).await;
     }
@@ -246,6 +274,15 @@ fn spawn_refresh(app: &App, client: &reqwest::Client, cache: &Cache, tx: &mpsc::
         })
         .await;
         let _ = tx.send(AppEvent::Refreshed { loc_key: loc.key(), seq, weather, alerts });
+        // AQHI is Canada-only (ECCC); a failure just leaves the field blank.
+        if loc.country_code.eq_ignore_ascii_case("CA") {
+            let res = cached_fetch(&cache, &format!("aqhi_{}", loc.key()), AQHI_TTL, now, || {
+                weather_tui::api::aqhi::fetch_aqhi(&client, loc.latitude, loc.longitude)
+            })
+            .await
+            .map(|(v, _)| v);
+            let _ = tx.send(AppEvent::Aqhi { loc_key: loc.key(), result: res });
+        }
     });
 }
 
@@ -333,184 +370,6 @@ async fn radar_worker(
         if tx.send(AppEvent::Radar { loc_key: req.loc.key(), view: req.view, result }).is_err() {
             break;
         }
-    }
-}
-
-async fn ensure_rv_index(
-    client: &reqwest::Client,
-    cache: &Cache,
-    now: i64,
-    index: &mut Option<(i64, RadarIndex)>,
-) -> Result<(), String> {
-    let need_index = match index {
-        Some((at, _)) => !Cache::is_fresh(*at, now, RADAR_INDEX_TTL),
-        None => true,
-    };
-    if need_index {
-        match rainviewer::fetch_index(client).await {
-            Ok(idx) => {
-                cache.put("radar_index", now, &idx);
-                *index = Some((now, idx));
-            }
-            Err(e) => {
-                if index.is_none() {
-                    if let Some(c) = cache.get::<RadarIndex>("radar_index") {
-                        *index = Some((c.fetched_at, c.value));
-                    }
-                }
-                if index.is_none() {
-                    return Err(e);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Download every missing tile for `frames` into the in-memory tile cache.
-/// Returns (tiles needed, tiles fetched OK, first error).
-async fn load_rv_tiles(
-    client: &reqwest::Client,
-    tiles: &mut HashMap<(String, u8, u32, u32), Tile>,
-    idx: &RadarIndex,
-    view: &radar::RadarView,
-    frames: &[RadarFrameRef],
-) -> (usize, usize, Option<String>) {
-    let needed = radar::tiles_needed(view, GRID_COLS, GRID_ROWS);
-    let mut missing: Vec<(String, u8, u32, u32, String)> = Vec::new();
-    for f in frames {
-        for &(tz, x, y) in &needed {
-            if !tiles.contains_key(&(f.path.clone(), tz, x, y)) {
-                missing.push((f.path.clone(), tz, x, y, idx.tile_url(f, tz, x, y)));
-            }
-        }
-    }
-    let missing_count = missing.len();
-    let mut set = JoinSet::new();
-    for (path, tz, x, y, url) in missing {
-        let client = client.clone();
-        set.spawn(async move { (path, tz, x, y, rainviewer::fetch_tile(&client, &url).await) });
-    }
-    let mut ok_count = 0usize;
-    let mut first_err: Option<String> = None;
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok((path, tz, x, y, Ok(tile))) => {
-                ok_count += 1;
-                tiles.insert((path, tz, x, y), tile);
-            }
-            Ok((_, _, _, _, Err(e))) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(format!("tile task failed: {e}"));
-                }
-            }
-        }
-    }
-    (missing_count, ok_count, first_err)
-}
-
-/// Third-party RainViewer loop (up to 12 past frames + nowcast frames).
-async fn rainviewer_frames(
-    client: &reqwest::Client,
-    cache: &Cache,
-    req: &RadarRequest,
-    tiles: &mut HashMap<(String, u8, u32, u32), Tile>,
-    index: &mut Option<(i64, RadarIndex)>,
-) -> Result<Vec<radar::SampledFrame>, String> {
-    let now = now_unix();
-    ensure_rv_index(client, cache, now, index).await?;
-    let idx = &index.as_ref().expect("index loaded above").1;
-
-    // Last 12 past frames plus any nowcast frames (RainViewer sends nowcast only sometimes).
-    let past: Vec<&RadarFrameRef> = idx.past().collect();
-    let start = past.len().saturating_sub(12);
-    let mut frames: Vec<RadarFrameRef> = past[start..].iter().map(|f| (*f).clone()).collect();
-    frames.extend(idx.frames.iter().filter(|f| f.is_forecast).take(4).cloned());
-    if frames.is_empty() {
-        return Err("Radar index has no frames".into());
-    }
-    let (missing_count, ok_count, first_err) = load_rv_tiles(client, tiles, idx, &req.view, &frames).await;
-    if missing_count > 0 && ok_count == 0 {
-        return Err(first_err.unwrap_or_else(|| "Radar tiles could not be loaded".into()));
-    }
-    let mut sampled = Vec::with_capacity(frames.len());
-    for f in &frames {
-        let path = f.path.clone();
-        let sf = radar::sample_frame_product(&req.view, GRID_COLS, GRID_ROWS, f.time, f.is_forecast, |z, x, y| {
-            tiles.get(&(path.clone(), z, x, y))
-        }, req.product);
-        sampled.push(sf);
-    }
-    Ok(sampled)
-}
-
-/// Coverage share of the latest RainViewer frame (best effort, used only for the cross-check).
-async fn rainviewer_latest_coverage(
-    client: &reqwest::Client,
-    cache: &Cache,
-    req: &RadarRequest,
-    tiles: &mut HashMap<(String, u8, u32, u32), Tile>,
-    index: &mut Option<(i64, RadarIndex)>,
-) -> Result<f64, String> {
-    let now = now_unix();
-    ensure_rv_index(client, cache, now, index).await?;
-    let idx = &index.as_ref().expect("index loaded above").1;
-    let latest = idx.past().last().cloned().ok_or("RainViewer index has no past frames")?;
-    let frames = vec![latest];
-    let (_, _, first_err) = load_rv_tiles(client, tiles, idx, &req.view, &frames).await;
-    let f = &frames[0];
-    let path = f.path.clone();
-    let sf = radar::sample_frame(&req.view, GRID_COLS, GRID_ROWS, f.time, f.is_forecast, |z, x, y| {
-        tiles.get(&(path.clone(), z, x, y))
-    });
-    if first_err.is_some() && sf.segs.iter().all(|s| s.is_none()) {
-        return Err(first_err.unwrap_or_default());
-    }
-    Ok(radar::frame_coverage_pct(&sf))
-}
-
-async fn build_radar(
-    client: &reqwest::Client,
-    cache: &Cache,
-    req: &RadarRequest,
-    tiles: &mut HashMap<(String, u8, u32, u32), Tile>,
-    index: &mut Option<(i64, RadarIndex)>,
-) -> Result<RadarReady, String> {
-    let now = now_unix();
-    if tiles.len() > MAX_TILE_CACHE {
-        tiles.clear();
-    }
-
-    // Official tier first: ECCC GeoMet radar mosaic (rain + snow), when it covers the view.
-    let mut official_err: Option<String> = None;
-    if req.official_first && radar_eccc::covers(req.view.center_lat, req.view.center_lon) {
-        match radar_eccc::fetch_radar_frames(client, &req.view, GRID_COLS, GRID_ROWS, now, req.product).await {
-            Ok(frames) if !frames.is_empty() => {
-                let official_pct = radar::frame_coverage_pct(frames.last().expect("non-empty"));
-                // Third-party coverage for the cross-check; failure just means no radar cross-check.
-                let xcheck = match rainviewer_latest_coverage(client, cache, req, tiles, index).await {
-                    Ok(third_pct) => Some(crosscheck::compare_radar_coverage(official_pct, third_pct)),
-                    Err(_) => None,
-                };
-                return Ok(RadarReady { frames, source: SourceId::EcccRadar.info(), xcheck });
-            }
-            Ok(_) => official_err = Some("GeoMet radar returned no frames".into()),
-            Err(e) => official_err = Some(e),
-        }
-    }
-
-    // Third-party tier: RainViewer (fallback when official fails or does not cover).
-    match rainviewer_frames(client, cache, req, tiles, index).await {
-        Ok(frames) => Ok(RadarReady { frames, source: SourceId::RainViewer.info(), xcheck: None }),
-        Err(e) => Err(match official_err {
-            Some(oe) => format!("{oe}; RainViewer fallback failed: {e}"),
-            None => e,
-        }),
     }
 }
 
@@ -633,6 +492,7 @@ fn handle_event(ev: AppEvent, app: &mut App) {
         AppEvent::Geocode { query, result } => app.apply_geocode(query, result),
         AppEvent::Point { lat, lon, result } => app.apply_point_forecast(lat, lon, result),
         AppEvent::Located(det) => app.apply_located(det),
+        AppEvent::Aqhi { loc_key, result } => app.apply_aqhi(loc_key, result),
         AppEvent::Tick(_) => {}
     }
 }
@@ -680,6 +540,37 @@ fn drain_actions(
             }
             Action::PointForecast { lat, lon, loc } => spawn_point_forecast(client.clone(), cache.clone(), loc, lat, lon, tx.clone()),
             Action::DetectLocation => spawn_detect(client, tx),
+            Action::SaveExport { path, content } => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                app.status = match std::fs::write(&path, content) {
+                    Ok(()) => format!("Saved {}", path.display()),
+                    Err(e) => format!("Export failed: {e}"),
+                };
+            }
+            Action::Notify { line } => {
+                let path = weather_tui::watch::log_path();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let write_res = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .and_then(|mut f| writeln!(f, "{line}"));
+                if let Err(e) = write_res {
+                    eprintln!("weather-tui: could not write notify log: {e}");
+                }
+                // Terminal bell for a new watch hit (only on a real terminal).
+                if std::io::stdout().is_terminal() {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(b"\x07");
+                    let _ = out.flush();
+                }
+            }
         }
     }
 }
@@ -732,6 +623,16 @@ async fn run_print(app: &mut App, client: &reqwest::Client, cache: &Cache, note:
         Ok((r, _)) => r,
         Err(e) => alerts::AlertsResult { alerts: Vec::new(), note: Some(format!("Alert feed unavailable: {e}")) },
     };
+
+    if loc.country_code.eq_ignore_ascii_case("CA") {
+        if let Ok((reading, _)) = cached_fetch(cache, &format!("aqhi_{}", loc.key()), AQHI_TTL, now, || {
+            weather_tui::api::aqhi::fetch_aqhi(client, loc.latitude, loc.longitude)
+        })
+        .await
+        {
+            app.aqhi = reading;
+        }
+    }
 
     app.data = Some(LocationData {
         weather,
@@ -867,6 +768,16 @@ fn print_report(app: &App, note: Option<String>) {
             units.fmt_snow(day.snow_sum_cm),
             units.fmt_precip(day.rain_sum_mm)
         );
+    }
+    println!();
+    println!("OUTLOOK");
+    let outlook_w = app.extras_weather().unwrap_or(w);
+    for line in weather_tui::outlook::outlook_lines(outlook_w, Some(w), &units) {
+        println!("  {line}");
+    }
+    if let Some(a) = &app.aqhi {
+        let (band, meaning) = weather_tui::outlook::aqhi_category(a.value);
+        println!("  AQHI {:.1} ({band} — {meaning}) · {} · {}", a.value, a.station, a.observed);
     }
     println!();
     println!("BRIEFING [{}]", d.briefing.source.label());

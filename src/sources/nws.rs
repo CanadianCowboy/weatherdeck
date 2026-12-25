@@ -370,6 +370,7 @@ pub fn parse_nws(
         current,
         hourly: slots,
         daily,
+        origin: String::new(),
         now_idx,
         fetched_at,
     })
@@ -403,7 +404,9 @@ pub async fn fetch_nws_forecast(
     let grid = get_json(client, &info.grid_url).await.ok();
     let obs = fetch_nearest_obs(client, &info.stations_url, lat, lon).await.ok();
     let tz = parse_tz(tz_name).or_else(|| parse_tz(&info.time_zone));
-    parse_nws(&hourly, grid.as_ref(), obs.as_ref(), tz, fetched_at, lat, lon)
+    let mut data = parse_nws(&hourly, grid.as_ref(), obs.as_ref(), tz, fetched_at, lat, lon)?;
+    data.origin = format!("grid {} {},{} · station obs", info.grid_id, info.grid_x, info.grid_y);
+    Ok(data)
 }
 
 async fn fetch_nearest_obs(client: &reqwest::Client, stations_url: &str, lat: f64, lon: f64) -> Result<Value, String> {

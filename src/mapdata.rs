@@ -360,7 +360,7 @@ fn put(cells: &mut [Option<MapCell>], cols: usize, col: usize, row: usize, glyph
 }
 
 /// Liang-Barsky clip of a segment to an axis-aligned box (x = lon, y = lat).
-fn clip_segment(
+pub(crate) fn clip_segment(
     x0: f64,
     y0: f64,
     x1: f64,
@@ -401,7 +401,7 @@ fn clip_segment(
     Some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
 }
 
-fn point_in_rings(rings: &[Vec<(f32, f32)>], lon: f64, lat: f64) -> bool {
+pub(crate) fn point_in_rings(rings: &[Vec<(f32, f32)>], lon: f64, lat: f64) -> bool {
     let mut inside = false;
     for ring in rings {
         let n = ring.len();
